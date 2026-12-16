@@ -147,17 +147,92 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
         expr = "local ids = {}; for i,p in ipairs(ARGV) do ids[i] = redis.call('XADD',KEYS[1],'*','statsRecord',p) end; return ids"
         return redis("EVAL", expr, "1", STREAM, *payloads).splitlines()
 
+    def verify_retention_replays():
+        if sql("SELECT DATABASE()") != "linkstamp_regression" or backlog() != 0:
+            raise RuntimeError("Replay fixture requires the idle, isolated statistics schema")
+        url = create().removeprefix("http://")
+        visit = payload(url, day)
+        snapshot = "verification:stream-backup:" + secrets.token_hex(8)
+        gate = proxy.arm((b"EVAL", b"EVALSHA"), GROUP.encode(), "hold-command")
+        try:
+            original_id = add([visit])[0]
+            if not re.fullmatch(r"\d+-\d+", original_id):
+                raise RuntimeError("Expected a synthetic Stream ID")
+            gate.wait()
+            assert totals(url) == [1, 1, 1]
+            assert inspect("XPENDING", STREAM, GROUP, original_id, original_id, "1")
+            saved = redis("EVAL", "return redis.call('SET',KEYS[2],redis.call('DUMP',KEYS[1]))",
+                          "2", STREAM, snapshot)
+            assert saved == "OK"
+        finally:
+            gate.release.set()
+
+        def drain():
+            wait_until(lambda: not redis("XRANGE", STREAM, original_id, original_id) and backlog() == 0,
+                       20, "replay fixture acknowledgement")
+            return totals(url)
+
+        def restore_pending():
+            restore = ("redis.call('RESTORE',KEYS[1],0,redis.call('GET',KEYS[2]),'REPLACE'); "
+                       "return #redis.call('XPENDING',KEYS[1],ARGV[1],ARGV[2],ARGV[2],1)")
+            restored = redis("EVAL", restore, "2", STREAM, snapshot, GROUP, original_id)
+            assert restored == "1"
+
+        def marker_count():
+            return int(sql(f"SELECT COUNT(*) FROM t_link_stats_event WHERE stream_id='{original_id}'"))
+
+        try:
+            assert drain() == [1, 1, 1] and marker_count() == 1
+            restore_pending()
+            assert drain() == [1, 1, 1] and marker_count() == 1
+
+            removed = sql(f"DELETE FROM t_link_stats_event WHERE stream_id='{original_id}'; SELECT ROW_COUNT()")
+            assert removed == "1" and marker_count() == 0
+            assert drain() == [1, 1, 1]
+
+            restore_pending()
+            assert drain() == [2, 2, 2] and marker_count() == 1
+            replay_id = add([visit])[0]
+            assert replay_id != original_id
+            wait_until(lambda: not redis("XRANGE", STREAM, replay_id, replay_id) and backlog() == 0,
+                       20, "new-ID replay acknowledgement")
+            assert totals(url) == [3, 3, 3] and marker_count() == 1
+            return {"same_id_with_marker": [1, 1, 1], "pruned_after_ack_without_restore": [1, 1, 1],
+                    "same_id_from_older_backup_after_pruning": [2, 2, 2],
+                    "identical_payload_with_new_stream_id": [3, 3, 3]}
+        finally:
+            redis("DEL", snapshot)
+
     poisoned = create().removeprefix("http://")
+    archived_code = "ar" + secrets.token_hex(3)
+    archived_url = f"127.0.0.1:{app_port}/{archived_code}"
+    archived_payload = payload(archived_url, day)
     rollback_before = metric("linkstamp.stats.rollback")
     exhausted_before = metric("linkstamp.stats.dead_letter", "exhausted", "reason")
-    bad, good = add([payload(f"127.0.0.1:{app_port}/missing-{secrets.token_hex(4)}", day),
-                     payload(poisoned, day)])
+    bad, good = add([archived_payload, payload(poisoned, day)])
     wait_until(lambda: metric("linkstamp.stats.rollback") > rollback_before, 10, "initial batch rollback")
     assert totals(poisoned) == [0, 0, 0]
     wait_until(lambda: not redis("XRANGE", STREAM, good, good) and not redis("XRANGE", STREAM, bad, bad),
                35, "poison isolation and exhausted retry")
     assert totals(poisoned) == [1, 1, 1] and metric("linkstamp.stats.dead_letter", "exhausted", "reason") - exhausted_before == 1
-    assert bad in redis("XRANGE", DEAD, "-", "+")
+    archived = []
+    for _, fields in inspect("XRANGE", DEAD, "-", "+"):
+        if isinstance(fields, list):
+            fields = dict(zip(fields[::2], fields[1::2], strict=True))
+        if fields.get("originalId") == bad:
+            archived.append(fields["statsRecord"])
+    assert archived == [archived_payload] and totals(archived_url) == [0, 0, 0]
+    restored_link = http_json(api + "/create", {"gid": gid, "originUrl": destination, "createdType": 1,
+                              "validDateType": 0, "customCode": archived_code, "describe": "dead-letter fixture"}, headers)
+    assert restored_link["fullShortUrl"].removeprefix("http://") == archived_url
+    replay_ids = [bad]
+    for count in (1, 2):
+        replay_id = add(archived)[0]
+        assert replay_id not in replay_ids
+        replay_ids.append(replay_id)
+        wait_until(lambda: not redis("XRANGE", STREAM, replay_id, replay_id) and backlog() == 0,
+                   18, "dead-letter payload replay")
+        assert totals(archived_url) == [count, count, count]
     invalid_before = metric("linkstamp.stats.dead_letter", "invalid_payload", "reason")
     add(["{invalid"])
     wait_until(lambda: metric("linkstamp.stats.dead_letter", "invalid_payload", "reason") - invalid_before == 1,
@@ -239,6 +314,7 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
     assert entries_added() == before + 1
     assert sql(f"SELECT COUNT(*) FROM t_link_stats_event WHERE stream_id='{retention_id}'") == "1"
 
+    retention_replays = verify_retention_replays()
     parallel_app()
     dual_url = create().removeprefix("http://")
     first = proxy.arm((b"EVAL", b"EVALSHA"), GROUP.encode(), "hold-command")
@@ -316,11 +392,15 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
             "xadd_reply_timeout": {"status": 302, "actual_stream_delta": 1, "unconfirmed_delta": 1,
                                    "independent_access_daily_total": [2, 2, 2]},
             "restart_before_ack": recovery_samples,
+            "retention_replays": retention_replays,
             "premature_dedupe_pruning": {"redis_entries_added": 1, "pending_when_pruned": 1,
                                          "before_prune_access_daily_total": [1, 1, 1],
                                          "after_reclaim_access_daily_total": [2, 2, 2], "dedupe_records_recreated": 1},
             "bad_batch": {"initial_good_rows": 0, "recovered_good_access_daily_total": [1, 1, 1],
                           "exhausted_dead_letter_delta": 1, "malformed_dead_letter_delta": 1},
+            "dead_letter_replay": {"original_visit_count": 0, "replayed_ids_distinct": len(set(replay_ids)) == 3,
+                                   "first_replay_access_daily_total": [1, 1, 1],
+                                   "second_replay_access_daily_total": [2, 2, 2]},
             "ack_failure": {"errors_delta": 1, "committed_access_daily_total": [1, 1, 1],
                             "last_commit_epoch_seconds": metric("linkstamp.stats.last.commit"),
                             "last_ack_epoch_seconds": metric("linkstamp.stats.last.ack")},
