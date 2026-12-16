@@ -1,4 +1,4 @@
-"""Generate the deterministic 80/20 JMeter input from 100 isolated paths."""
+"""Generate deterministic 80/20 or single-hotspot JMeter input from 100 isolated paths."""
 
 import argparse
 import csv
@@ -12,6 +12,7 @@ def main():
     parser.add_argument("fixture", type=Path, help="100 unique local paths, one per line")
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=802022)
+    parser.add_argument("--single-hotspot", action="store_true", help="Assign 95 percent of arrivals to the first path")
     args = parser.parse_args()
     paths = [line.strip() for line in args.fixture.read_text(encoding="utf-8-sig").splitlines()
              if line.strip()]
@@ -20,7 +21,7 @@ def main():
     if any(not path.startswith("/") or urlsplit(path).netloc or urlsplit(path).path == "/"
            for path in paths):
         parser.error("only relative short-link paths are allowed")
-    weights = [40] * 20 + [3] * 40 + [2] * 40
+    weights = [1881] + [1] * 99 if args.single_hotspot else [40] * 20 + [3] * 40 + [2] * 40
     rows = [(path, "https://example.com/") for path, weight in zip(paths, weights, strict=True)
             for _ in range(weight)]
     random.Random(args.seed).shuffle(rows)

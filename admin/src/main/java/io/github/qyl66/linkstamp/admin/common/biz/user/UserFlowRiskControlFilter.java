@@ -55,6 +55,7 @@ public class UserFlowRiskControlFilter implements Filter {
     private final UserFlowRiskControlConfiguration userFlowRiskControlConfiguration;
 
     private static final String USER_FLOW_RISK_CONTROL_LUA_SCRIPT_PATH = "lua/user_flow_risk_control.lua";
+    private static final String RATE_KEY_PREFIX = "short-link:user-flow-risk-control:";
 
     @SneakyThrows
     @Override
@@ -62,10 +63,13 @@ public class UserFlowRiskControlFilter implements Filter {
         DefaultRedisScript<Long> redisScript = new DefaultRedisScript<>();
         redisScript.setScriptSource(new ResourceScriptSource(new ClassPathResource(USER_FLOW_RISK_CONTROL_LUA_SCRIPT_PATH)));
         redisScript.setResultType(Long.class);
-        String username = Optional.ofNullable(UserContext.getUsername()).orElse("other");
+        String accessKey = Optional.ofNullable(UserContext.getUsername())
+                .map(username -> RATE_KEY_PREFIX + "user:" + username)
+                .orElse(RATE_KEY_PREFIX + "anonymous");
         Long result;
         try {
-            result = stringRedisTemplate.execute(redisScript, Lists.newArrayList(username), userFlowRiskControlConfiguration.getTimeWindow());
+            result = stringRedisTemplate.execute(redisScript, Lists.newArrayList(accessKey),
+                    userFlowRiskControlConfiguration.getTimeWindow());
         } catch (Throwable ex) {
             log.error("执行用户请求流量限制LUA脚本出错", ex);
             returnJson((HttpServletResponse) response, JSON.toJSONString(Results.failure(new ClientException(FLOW_LIMIT_ERROR))));

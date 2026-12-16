@@ -21,7 +21,6 @@ package io.github.qyl66.linkstamp.admin.controller;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import io.github.qyl66.linkstamp.admin.common.convention.result.Result;
-import io.github.qyl66.linkstamp.admin.common.convention.result.Results;
 import io.github.qyl66.linkstamp.admin.dto.req.RecycleBinRecoverReqDTO;
 import io.github.qyl66.linkstamp.admin.dto.req.RecycleBinRemoveReqDTO;
 import io.github.qyl66.linkstamp.admin.dto.req.RecycleBinSaveReqDTO;
@@ -53,8 +52,7 @@ public class RecycleBinController {
     @PostMapping("/api/short-link/admin/v1/recycle-bin/save")
     public Result<Void> saveRecycleBin(@RequestBody RecycleBinSaveReqDTO requestParam) {
         groupService.requireOwnedGroup(requestParam.getGid());
-        shortLinkActualRemoteService.saveRecycleBin(requestParam);
-        return Results.success();
+        return shortLinkActualRemoteService.saveRecycleBin(requestParam);
     }
 
     /**
@@ -71,8 +69,7 @@ public class RecycleBinController {
     @PostMapping("/api/short-link/admin/v1/recycle-bin/recover")
     public Result<Void> recoverRecycleBin(@RequestBody RecycleBinRecoverReqDTO requestParam) {
         groupService.requireOwnedGroup(requestParam.getGid());
-        shortLinkActualRemoteService.recoverRecycleBin(requestParam);
-        return Results.success();
+        return shortLinkActualRemoteService.recoverRecycleBin(requestParam);
     }
 
     /**
@@ -81,7 +78,6 @@ public class RecycleBinController {
     @PostMapping("/api/short-link/admin/v1/recycle-bin/remove")
     public Result<Void> removeRecycleBin(@RequestBody RecycleBinRemoveReqDTO requestParam) {
         groupService.requireOwnedGroup(requestParam.getGid());
-        shortLinkActualRemoteService.removeRecycleBin(requestParam);
-        return Results.success();
+        return shortLinkActualRemoteService.removeRecycleBin(requestParam);
     }
 }

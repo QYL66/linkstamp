@@ -220,9 +220,9 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                         .orElse("0")
         );
         int uvSum = oldUserCnt + newUserCnt;
-        double oldRatio = (double) oldUserCnt / uvSum;
+        double oldRatio = uvSum == 0 ? 0 : (double) oldUserCnt / uvSum;
         double actualOldRatio = Math.round(oldRatio * 100.0) / 100.0;
-        double newRatio = (double) newUserCnt / uvSum;
+        double newRatio = uvSum == 0 ? 0 : (double) newUserCnt / uvSum;
         double actualNewRatio = Math.round(newRatio * 100.0) / 100.0;
         ShortLinkStatsUvRespDTO newUvRespDTO = ShortLinkStatsUvRespDTO.builder()
                 .uvType("newUser")
@@ -456,7 +456,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                 .eq(LinkAccessLogsDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .between(LinkAccessLogsDO::getCreateTime, requestParam.getStartDate(), requestParam.getEndDate())
                 .eq(LinkAccessLogsDO::getDelFlag, 0)
-                .orderByDesc(LinkAccessLogsDO::getCreateTime);
+                .orderByDesc(LinkAccessLogsDO::getCreateTime, LinkAccessLogsDO::getId);
         IPage<LinkAccessLogsDO> linkAccessLogsDOIPage = linkAccessLogsMapper.selectPage(requestParam, queryWrapper);
         if (CollUtil.isEmpty(linkAccessLogsDOIPage.getRecords())) {
             return new Page<>();
@@ -464,6 +464,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
         IPage<ShortLinkStatsAccessRecordRespDTO> actualResult = linkAccessLogsDOIPage.convert(each -> BeanUtil.toBean(each, ShortLinkStatsAccessRecordRespDTO.class));
         List<String> userAccessLogsList = actualResult.getRecords().stream()
                 .map(ShortLinkStatsAccessRecordRespDTO::getUser)
+                .distinct()
                 .toList();
         List<Map<String, Object>> uvTypeList = linkAccessLogsMapper.selectUvTypeByUsers(
                 requestParam.getGid(),
@@ -479,7 +480,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                     .findFirst()
                     .map(item -> item.get("uvType"))
                     .map(Object::toString)
-                    .orElse("旧访客");
+                    .orElse("未识别");
             each.setUvType(uvType);
         });
         return actualResult;
@@ -496,6 +497,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                 .convert(each -> BeanUtil.toBean(each, ShortLinkStatsAccessRecordRespDTO.class));
         List<String> userAccessLogsList = actualResult.getRecords().stream()
                 .map(ShortLinkStatsAccessRecordRespDTO::getUser)
+                .distinct()
                 .toList();
         List<Map<String, Object>> uvTypeList = linkAccessLogsMapper.selectGroupUvTypeByUsers(
                 requestParam.getGid(),
@@ -509,7 +511,7 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
                     .findFirst()
                     .map(item -> item.get("uvType"))
                     .map(Object::toString)
-                    .orElse("旧访客");
+                    .orElse("未识别");
             each.setUvType(uvType);
         });
         return actualResult;
@@ -517,9 +519,10 @@ public class ShortLinkStatsServiceImpl implements ShortLinkStatsService {
 
     private void checkShortLinkBelongsToGroup(String gid, String fullShortUrl) {
         checkGroupBelongToUser(gid);
-        if (fullShortUrl == null || shortLinkGotoMapper.selectCount(Wrappers.lambdaQuery(ShortLinkGotoDO.class)
+        ShortLinkGotoDO route = fullShortUrl == null ? null : shortLinkGotoMapper.selectOne(Wrappers.lambdaQuery(ShortLinkGotoDO.class)
                 .eq(ShortLinkGotoDO::getFullShortUrl, fullShortUrl)
-                .eq(ShortLinkGotoDO::getGid, gid)) == 0) {
+                .eq(ShortLinkGotoDO::getGid, gid));
+        if (route == null || !fullShortUrl.equals(route.getFullShortUrl())) {
             throw new ServiceException("短链接与分组标识不匹配");
         }
     }

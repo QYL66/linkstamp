@@ -41,8 +41,11 @@ import io.github.qyl66.linkstamp.project.dao.mapper.LinkStatsTodayMapper;
 import io.github.qyl66.linkstamp.project.dao.mapper.ShortLinkGotoMapper;
 import io.github.qyl66.linkstamp.project.dao.mapper.ShortLinkMapper;
 import io.github.qyl66.linkstamp.project.dto.biz.ShortLinkStatsRecordDTO;
+import io.github.qyl66.linkstamp.project.mq.VisitStatsMetrics;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Date;
@@ -84,6 +87,7 @@ class VisitStatsBatchWriter {
     private final LinkNetworkStatsMapper networkMapper;
     private final LinkLocaleStatsMapper localeMapper;
     private final TransactionTemplate transactionTemplate;
+    private final VisitStatsMetrics metrics;
 
     record Visit(String id, ShortLinkStatsRecordDTO record, JSONObject locale) {
         String url() {
@@ -97,7 +101,25 @@ class VisitStatsBatchWriter {
             byUrl.computeIfAbsent(visit.url(), ignored -> new ArrayList<>()).add(visit);
         }
         Map<String, String> routes = loadRoutes(byUrl.keySet());
-        transactionTemplate.executeWithoutResult(status -> writeBatch(batch, byUrl, routes));
+        Integer duplicates = transactionTemplate.execute(status -> {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    metrics.recordCommit();
+                }
+
+                @Override
+                public void afterCompletion(int completionStatus) {
+                    if (completionStatus == STATUS_ROLLED_BACK) {
+                        metrics.rolledBack.increment();
+                    }
+                }
+            });
+            return writeBatch(batch, byUrl, routes);
+        });
+        if (duplicates != null) {
+            metrics.deduplicated.increment(duplicates);
+        }
     }
 
     private Map<String, String> loadRoutes(Collection<String> urls) {
@@ -119,7 +141,7 @@ class VisitStatsBatchWriter {
         return routes;
     }
 
-    private void writeBatch(List<Visit> batch, Map<String, List<Visit>> byUrl, Map<String, String> routes) {
+    private int writeBatch(List<Visit> batch, Map<String, List<Visit>> byUrl, Map<String, String> routes) {
         Map<String, Long> rowIds = new HashMap<>();
         // Take current DB locks in URL order before any consistent read establishes a MySQL snapshot.
         // This serializes same-link UV/UIP calculation across consumers sharing a route read lock.
@@ -144,9 +166,10 @@ class VisitStatsBatchWriter {
             }
         }
         if (fresh.isEmpty()) {
-            return;
+            return batch.size();
         }
 
+        int duplicates = batch.size() - fresh.size();
         eventMapper.insertEvents(fresh.stream().sorted().toList());
         Aggregates aggregates = new Aggregates();
         for (var group : byUrl.entrySet()) {
@@ -159,6 +182,7 @@ class VisitStatsBatchWriter {
             shortLinkMapper.incrementStats(routes.get(url), rowIds.get(url), counts.pv, counts.uv, counts.uip);
         }
         flush(aggregates);
+        return duplicates;
     }
 
     private Counts aggregateLink(List<Visit> visits, Aggregates aggregates) {

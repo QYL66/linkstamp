@@ -1,0 +1,37 @@
+{
+  "published_evidence": "aggregate metrics",
+  "date": "2026-12-16",
+  "case_history_reconciliation": {
+    "exact_variant_totals_pv_uv_uip": [
+      [
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1
+      ]
+    ],
+    "original_rows_unchanged": true
+  },
+  "local_history_audit": {
+    "route_shards": 16,
+    "retained_access_records": 40,
+    "collision_groups": 0
+  },
+  "stress_runs": {
+    "completed_redirects": 77220,
+    "runs": 9
+  },
+  "deduplication_sample": {
+    "events": 5400,
+    "allocated_bytes": 229376
+  },
+  "redis_recovery": {
+    "registered_routes": 19,
+    "valid_redirects": 16,
+    "invalid_redirects_rejected": 3
+  }
+}

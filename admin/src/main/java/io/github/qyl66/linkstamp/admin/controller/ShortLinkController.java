@@ -21,7 +21,6 @@ package io.github.qyl66.linkstamp.admin.controller;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import io.github.qyl66.linkstamp.admin.common.convention.result.Result;
-import io.github.qyl66.linkstamp.admin.common.convention.result.Results;
 import io.github.qyl66.linkstamp.admin.remote.ShortLinkActualRemoteService;
 import io.github.qyl66.linkstamp.admin.remote.dto.req.ShortLinkBatchCreateReqDTO;
 import io.github.qyl66.linkstamp.admin.remote.dto.req.ShortLinkCreateReqDTO;
@@ -85,8 +84,7 @@ public class ShortLinkController {
         if (!requestParam.getOriginGid().equals(requestParam.getGid())) {
             groupService.requireOwnedGroup(requestParam.getGid());
         }
-        shortLinkActualRemoteService.updateShortLink(requestParam);
-        return Results.success();
+        return shortLinkActualRemoteService.updateShortLink(requestParam);
     }
 
     /**

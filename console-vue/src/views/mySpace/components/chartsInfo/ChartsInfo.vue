@@ -1,6 +1,6 @@
 <!-- LinkStamp changes: show actual region statistics without bundled map data. -->
 <template>
-  <el-dialog v-model="dialogVisible" :title="props.title" width="960px" destroy-on-close @closed="resetView">
+  <el-dialog v-model="dialogVisible" :title="props.title" width="960px" destroy-on-close @close="emit('close')" @closed="resetView">
     <div class="stats-toolbar">
       <p>{{ isGroup ? '共 ' + props.nums + ' 条短链' : props.originUrl }}</p>
       <el-date-picker v-model="dateValue" type="daterange" range-separator="至" start-placeholder="开始日期"
@@ -104,7 +104,11 @@
           <!-- 访客类型 -->
           <TitleContent v-if="!isGroup" class="chart-item" title="访客类型">
             <template #content>
-              <ProgressPie style="height: 100%; width: 100%" :labels="['新访客', '旧访客']" :data="userTypeList"></ProgressPie>
+              <div v-if="props.info">
+                {{ dateValue[0] }} 至 {{ dateValue[1] }}（UTC+8），去重访客 {{ props.info.uv }} 人
+              </div>
+              <ProgressPie style="height: 100%; width: 100%"
+                :labels="[`新访客 ${userTypeList[0]} 人`, `老访客 ${userTypeList[1]} 人`]" :data="userTypeList" />
             </template>
           </TitleContent>
           <!-- 访问网络 -->
@@ -199,7 +203,7 @@ const dailyXAxis = ref([])
 const showPane = ref('访问数据')
 const defaultRange = () => [getLastWeekFormatDate().slice(0, 10), getTodayFormatDate().slice(0, 10)]
 const dateValue = ref(defaultRange())
-const emit = defineEmits(['changeTime', 'changePage'])
+const emit = defineEmits(['changeTime', 'changePage', 'close'])
 const props = defineProps({
   title: String,
   info: Object,

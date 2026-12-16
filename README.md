@@ -3,17 +3,23 @@
 带分组管理、二维码和 PV / UV / 独立 IP 统计的短链接系统。跳转返回 `302`，访问统计交给 Redis Stream 消费者批量入库。
 
 ```text
-GET /{shortCode} ─┬─→ 302 Location
-                 └─→ XADD → 批内聚合 → MySQL COMMIT → XACK
+GET /{shortCode} → 解析跳转目标 → 尝试 XADD → 302 Location
+                         Redis Stream → 批内聚合 → MySQL COMMIT → XACK
 ```
 
 `Java 17` `Spring Boot 4.0.9` `MySQL 8.0` `Redis Streams` `Vue 3` · [Apache-2.0](LICENSE)
 
-[本机启动](#本机启动) · [系统设计](#系统设计) · [实测结果](#实测结果) · [项目预览](#项目预览) · [目录结构](#目录结构)
+[本机启动](#本机启动) · [系统设计](#系统设计) · [最新复验](docs/completion-20261216.md) · [上游与改动](docs/contributions.md)
+
+四访客实测中，区间 UV 为 3，旧看板误报新 1、老 3。修复后为新 2、老 1，与实际明细一致。日期切换与翻页各自校验请求顺序，迟到响应不会覆盖当前结果。[看板前后对账](docs/terminal-verification.md#首轮交付)
+
+隔离实测中，自动短码在 MySQL 确认占码冲突后换候选重试。Redis 整体不可用时，跳转入口返回 `503`；用空 Redis 重建后，16 条活动链接均返回正确目标，过期、回收站及永久删除链接仍不可跳转。[创建与恢复](docs/completion-20261216.md#创建看板和-redis-故障)
+
+修改、回收和恢复共用短链回填锁，缓存热命中仍直接返回。MySQL 与 Redis 隔离实测中，旧版两种并发顺序都能让后续跳转读到旧目标，改后两种顺序的后续请求均跳到新目标。统计端单独验证 XADD 结果未知和提交后重领，同一 Stream ID 只增加一次访问统计。[缓存与故障证据](docs/verification.md#缓存事务与迁移)
 
 ## 实测结果
 
-| 500 RPS 档 | 复验结果 |
+| 2026-11-23 历史 500 RPS 档 | 三轮结果，本次按原始行重算 |
 | --- | ---: |
 | 实际成功吞吐 | 499.183–499.400 RPS |
 | 跳转 P99 | 44 / **45** / 50 ms |
@@ -22,7 +28,9 @@ GET /{shortCode} ─┬─→ 302 Location
 
 单应用实例，MySQL、Redis 与 JMeter 共机运行。100 条短链按 80/20 热点分布发压，JMeter 使用开放式线程组和 Java 持久连接，每轮稳态 60 秒。500 RPS 是最高已复验档位。对账检查访问明细、Stream 去重记录、日报 PV 和累计 PV。
 
-[完整压测报告](docs/benchmark-report.md) · [逐轮数据](docs/benchmark/batch-jmeter-summary.csv) · [JMeter 复现](docs/benchmark.md#复现)
+2026-12-15 恢复相同快照和联合索引后，改前改后各复跑三轮 500 RPS。两边各有 101,361 次成功跳转，六轮均无错误、停压积压为零且四项对账一致。[本次可比复验与积压曲线](docs/verification.md#性能证据)
+
+[上游 nageoffer/shortlink](https://gitee.com/nageoffer/shortlink) · [完整压测报告](docs/benchmark-report.md) · [逐轮数据](docs/benchmark/batch-jmeter-summary.csv) · [JMeter 复现](docs/benchmark.md#复现)
 
 ## 项目预览
 

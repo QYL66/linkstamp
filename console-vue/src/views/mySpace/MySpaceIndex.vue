@@ -143,7 +143,7 @@
     </div>
     <ChartsInfo ref="chartsInfoRef" :title="chartsInfoTitle" :info="chartsInfo" :tableInfo="tableInfo"
       :isGroup="isGroup" :nums="statsGroupCount" :originUrl="originUrl1"
-      @changeTime="changeTime" @changePage="changePage" />
+      @changeTime="changeTime" @changePage="changePage" @close="closeStats" />
     <el-dialog v-model="groupDialog" :title="editGid ? '编辑分组' : '新建分组'" width="420px">
       <el-form label-position="top" @submit.prevent="saveGroup">
         <el-form-item label="分组名称">
@@ -418,7 +418,8 @@ const statsTarget = ref()
 const isGroup = computed(() => Boolean(statsTarget.value?.group))
 const statsGroupCount = computed(() => editableTabs.value.find((group) => group.gid === statsTarget.value?.gid)?.shortLinkCount ?? 0)
 const statsFormData = reactive({ startDate: '', endDate: '', size: 10, current: 1 })
-let statsRequest = 0
+let statsQuery = 0
+let statsPage = 0
 
 function setStatsDates(dates) {
   statsFormData.startDate = dates?.[0] ? dates[0].slice(0, 10) + ' 00:00:00' : getLastWeekFormatDate()
@@ -430,20 +431,29 @@ function statsParams() {
   return { ...statsFormData, gid, fullShortUrl, enableStatus }
 }
 
-async function loadStats() {
-  const request = ++statsRequest
+function loadStats() {
+  const query = ++statsQuery
+  chartsInfo.value = undefined
+  tableInfo.value = undefined
   const params = statsParams()
+  const getSummary = isGroup.value ? API.group.queryGroupStats : API.smallLinkPage.queryLinkStats
+  return Promise.all([requestSummary(getSummary, params, query), requestPage(params, query)])
+}
+
+async function requestSummary(getSummary, params, query) {
   try {
-    const [summary, history] = await (isGroup.value
-      ? Promise.all([API.group.queryGroupStats(params), API.group.queryGroupTable(params)])
-      : Promise.all([API.smallLinkPage.queryLinkStats(params), API.smallLinkPage.queryLinkTable(params)]))
-    if (request !== statsRequest) return
-    chartsInfo.value = unwrap(summary)
-    unwrap(history)
-    tableInfo.value = history
+    const summary = await getSummary(params)
+    if (query === statsQuery) chartsInfo.value = unwrap(summary)
   } catch (error) {
-    if (request === statsRequest) ElMessage.error(error.message)
+    if (query === statsQuery) ElMessage.error(error.message)
   }
+}
+
+function closeStats() {
+  ++statsQuery
+  statsTarget.value = undefined
+  chartsInfo.value = undefined
+  tableInfo.value = undefined
 }
 
 function chartsVisible(row) {
@@ -466,20 +476,23 @@ function changeTime(dates) {
   return loadStats()
 }
 
-async function changePage({ current, size }) {
+function changePage({ current, size }) {
   if (!statsTarget.value) return
-  const request = ++statsRequest
   statsFormData.current = current ?? 1
   statsFormData.size = size ?? 10
-  const params = statsParams()
+  return requestPage(statsParams(), statsQuery)
+}
+
+async function requestPage(params, query) {
+  const page = ++statsPage
   try {
     const result = await (isGroup.value ? API.group.queryGroupTable(params) : API.smallLinkPage.queryLinkTable(params))
-    if (request === statsRequest) {
+    if (query === statsQuery && page === statsPage) {
       unwrap(result)
       tableInfo.value = result
     }
   } catch (error) {
-    if (request === statsRequest) ElMessage.error(error.message)
+    if (query === statsQuery && page === statsPage) ElMessage.error(error.message)
   }
 }
 </script>

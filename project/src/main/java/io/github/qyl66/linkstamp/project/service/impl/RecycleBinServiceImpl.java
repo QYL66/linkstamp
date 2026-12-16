@@ -34,11 +34,8 @@ import io.github.qyl66.linkstamp.project.dto.req.ShortLinkRecycleBinPageReqDTO;
 import io.github.qyl66.linkstamp.project.dto.resp.ShortLinkPageRespDTO;
 import io.github.qyl66.linkstamp.project.service.RecycleBinService;
 import lombok.RequiredArgsConstructor;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
-
-import static io.github.qyl66.linkstamp.project.common.constant.RedisKeyConstant.GOTO_IS_NULL_SHORT_LINK_KEY;
-import static io.github.qyl66.linkstamp.project.common.constant.RedisKeyConstant.GOTO_SHORT_LINK_KEY;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 回收站管理接口实现层
@@ -47,10 +44,12 @@ import static io.github.qyl66.linkstamp.project.common.constant.RedisKeyConstant
 @RequiredArgsConstructor
 public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLinkDO> implements RecycleBinService {
 
-    private final StringRedisTemplate stringRedisTemplate;
+    private final RedirectCacheCoordinator redirectCache;
 
+    @Transactional(rollbackFor = Exception.class)
     @Override
     public void saveRecycleBin(RecycleBinSaveReqDTO requestParam) {
+        redirectCache.lockForChange(requestParam.getFullShortUrl());
         LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .eq(ShortLinkDO::getGid, requestParam.getGid())
@@ -59,8 +58,9 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
         ShortLinkDO shortLinkDO = ShortLinkDO.builder()
                 .enableStatus(1)
                 .build();
-        baseMapper.update(shortLinkDO, updateWrapper);
-        stringRedisTemplate.delete(String.format(GOTO_SHORT_LINK_KEY, requestParam.getFullShortUrl()));
+        if (baseMapper.update(shortLinkDO, updateWrapper) > 0) {
+            redirectCache.invalidate(requestParam.getFullShortUrl());
+        }
     }
 
     @Override
@@ -73,8 +73,10 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
         });
     }
 
+    @Transactional(rollbackFor = Exception.class)
     @Override
     public void recoverRecycleBin(RecycleBinRecoverReqDTO requestParam) {
+        redirectCache.lockForChange(requestParam.getFullShortUrl());
         LambdaUpdateWrapper<ShortLinkDO> updateWrapper = Wrappers.lambdaUpdate(ShortLinkDO.class)
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
                 .eq(ShortLinkDO::getGid, requestParam.getGid())
@@ -83,8 +85,9 @@ public class RecycleBinServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLin
         ShortLinkDO shortLinkDO = ShortLinkDO.builder()
                 .enableStatus(0)
                 .build();
-        baseMapper.update(shortLinkDO, updateWrapper);
-        stringRedisTemplate.delete(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, requestParam.getFullShortUrl()));
+        if (baseMapper.update(shortLinkDO, updateWrapper) > 0) {
+            redirectCache.invalidate(requestParam.getFullShortUrl());
+        }
     }
 
     @Override

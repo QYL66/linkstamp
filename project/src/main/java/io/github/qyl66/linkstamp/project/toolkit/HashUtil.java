@@ -35,11 +35,11 @@ public class HashUtil {
 
     private static String convertDecToBase62(long num) {
         StringBuilder sb = new StringBuilder();
-        while (num > 0) {
+        do {
             int i = (int) (num % SIZE);
             sb.append(CHARS[i]);
             num /= SIZE;
-        }
+        } while (num > 0);
         return sb.reverse().toString();
     }
 

@@ -649,7 +649,7 @@ CREATE TABLE `t_link_9`
 CREATE TABLE `t_link_access_logs`
 (
     `id`             bigint(20) NOT NULL AUTO_INCREMENT COMMENT 'ID',
-    `full_short_url` varchar(128) DEFAULT NULL COMMENT '完整短链接',
+    `full_short_url` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT '完整短链接',
     `user`           varchar(64)  DEFAULT NULL COMMENT '用户信息',
     `ip`             varchar(64)  DEFAULT NULL COMMENT 'IP',
     `browser`        varchar(64)  DEFAULT NULL COMMENT '浏览器',
@@ -669,7 +669,7 @@ CREATE TABLE `t_link_access_logs`
 CREATE TABLE `t_link_access_stats`
 (
     `id`             bigint(20) NOT NULL AUTO_INCREMENT COMMENT 'ID',
-    `full_short_url` varchar(128) DEFAULT NULL COMMENT '完整短链接',
+    `full_short_url` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT '完整短链接',
     `date`           date         DEFAULT NULL COMMENT '日期',
     `pv`             int(11) DEFAULT NULL COMMENT '访问量',
     `uv`             int(11) DEFAULT NULL COMMENT '独立访客数',
@@ -686,7 +686,7 @@ CREATE TABLE `t_link_access_stats`
 CREATE TABLE `t_link_browser_stats`
 (
     `id`             bigint(20) NOT NULL AUTO_INCREMENT COMMENT 'ID',
-    `full_short_url` varchar(128) DEFAULT NULL COMMENT '完整短链接',
+    `full_short_url` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT '完整短链接',
     `date`           date         DEFAULT NULL COMMENT '日期',
     `cnt`            int(11) DEFAULT NULL COMMENT '访问量',
     `browser`        varchar(64)  DEFAULT NULL COMMENT '浏览器',
@@ -700,7 +700,7 @@ CREATE TABLE `t_link_browser_stats`
 CREATE TABLE `t_link_device_stats`
 (
     `id`             bigint(20) NOT NULL AUTO_INCREMENT COMMENT 'ID',
-    `full_short_url` varchar(128) DEFAULT NULL COMMENT '完整短链接',
+    `full_short_url` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT '完整短链接',
     `date`           date         DEFAULT NULL COMMENT '日期',
     `cnt`            int(11) DEFAULT NULL COMMENT '访问量',
     `device`         varchar(64)  DEFAULT NULL COMMENT '访问设备',
@@ -859,7 +859,7 @@ CREATE TABLE `t_link_goto_9`
 CREATE TABLE `t_link_locale_stats`
 (
     `id`             bigint(20) NOT NULL AUTO_INCREMENT COMMENT 'ID',
-    `full_short_url` varchar(128) DEFAULT NULL COMMENT '完整短链接',
+    `full_short_url` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT '完整短链接',
     `date`           date         DEFAULT NULL COMMENT '日期',
     `cnt`            int(11) DEFAULT NULL COMMENT '访问量',
     `province`       varchar(64)  DEFAULT NULL COMMENT '省份名称',
@@ -876,7 +876,7 @@ CREATE TABLE `t_link_locale_stats`
 CREATE TABLE `t_link_network_stats`
 (
     `id`             bigint(20) NOT NULL AUTO_INCREMENT COMMENT 'ID',
-    `full_short_url` varchar(128) DEFAULT NULL COMMENT '完整短链接',
+    `full_short_url` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT '完整短链接',
     `date`           date         DEFAULT NULL COMMENT '日期',
     `cnt`            int(11) DEFAULT NULL COMMENT '访问量',
     `network`        varchar(64)  DEFAULT NULL COMMENT '访问网络',
@@ -890,7 +890,7 @@ CREATE TABLE `t_link_network_stats`
 CREATE TABLE `t_link_os_stats`
 (
     `id`             bigint(20) NOT NULL AUTO_INCREMENT COMMENT 'ID',
-    `full_short_url` varchar(128) DEFAULT NULL COMMENT '完整短链接',
+    `full_short_url` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT '完整短链接',
     `date`           date         DEFAULT NULL COMMENT '日期',
     `cnt`            int(11) DEFAULT NULL COMMENT '访问量',
     `os`             varchar(64)  DEFAULT NULL COMMENT '操作系统',
@@ -904,7 +904,7 @@ CREATE TABLE `t_link_os_stats`
 CREATE TABLE `t_link_stats_today`
 (
     `id`             bigint(20) NOT NULL AUTO_INCREMENT COMMENT 'ID',
-    `full_short_url` varchar(128) DEFAULT NULL COMMENT '短链接',
+    `full_short_url` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT '短链接',
     `date`           date         DEFAULT NULL COMMENT '日期',
     `today_pv`       int(11) DEFAULT '0' COMMENT '今日PV',
     `today_uv`       int(11) DEFAULT '0' COMMENT '今日UV',

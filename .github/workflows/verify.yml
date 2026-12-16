@@ -1,0 +1,28 @@
+name: Verify without service credentials
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build-and-history:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python scripts/check-benchmark.py
+      - run: python scripts/diagnose-stats.py --self-check
+      - run: mvn -B -pl aggregation,gateway -am -Dmaven.jar.forceCreation=true -DskipTests package
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node console-vue/tests/dashboard-order.check.mjs

@@ -34,8 +34,13 @@ import io.github.qyl66.linkstamp.project.dto.resp.ShortLinkPageRespDTO;
 import io.github.qyl66.linkstamp.project.handler.CustomBlockHandler;
 import io.github.qyl66.linkstamp.project.service.ShortLinkService;
 import jakarta.servlet.ServletRequest;
-import jakarta.servlet.ServletResponse;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.redisson.client.RedisException;
+import org.springframework.dao.QueryTimeoutException;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.RedisSystemException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -50,6 +55,7 @@ import java.util.List;
  */
 @RestController
 @RequiredArgsConstructor
+@Slf4j
 public class ShortLinkController {
 
     private final ShortLinkService shortLinkService;
@@ -58,8 +64,16 @@ public class ShortLinkController {
      * 短链接跳转原始链接
      */
     @GetMapping("/{short-uri}")
-    public void restoreUrl(@PathVariable("short-uri") String shortUri, ServletRequest request, ServletResponse response) {
-        shortLinkService.restoreUrl(shortUri, request, response);
+    public void restoreUrl(@PathVariable("short-uri") String shortUri, ServletRequest request, HttpServletResponse response) {
+        try {
+            shortLinkService.restoreUrl(shortUri, request, response);
+        } catch (RedisConnectionFailureException | RedisSystemException | RedisException | QueryTimeoutException ex) {
+            log.warn("短链接跳转依赖暂时不可用", ex);
+            if (!response.isCommitted()) {
+                response.setHeader("Retry-After", "1");
+                response.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+            }
+        }
     }
 
     /**

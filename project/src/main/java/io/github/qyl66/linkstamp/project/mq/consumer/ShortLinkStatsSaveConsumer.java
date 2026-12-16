@@ -23,7 +23,9 @@ import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONException;
 import com.alibaba.fastjson2.JSONObject;
 import io.github.qyl66.linkstamp.project.dto.biz.ShortLinkStatsRecordDTO;
+import io.github.qyl66.linkstamp.project.mq.VisitStatsMetrics;
 import io.github.qyl66.linkstamp.project.mq.consumer.VisitStatsBatchWriter.Visit;
+import io.micrometer.core.instrument.Timer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
@@ -67,6 +69,7 @@ import static io.github.qyl66.linkstamp.project.common.constant.ShortLinkConstan
 public class ShortLinkStatsSaveConsumer {
 
     private static final int MAX_ATTEMPTS = 5;
+    private static final int PENDING_PAGE_SIZE = 50;
     private static final DefaultRedisScript<Long> ACKNOWLEDGE = new DefaultRedisScript<>(
             """
             local acknowledged = {}
@@ -90,9 +93,11 @@ public class ShortLinkStatsSaveConsumer {
             """, Long.class);
 
     private final String consumerName = "stats-" + UUID.randomUUID();
+    private String pendingCursor;
     private final RedissonClient redissonClient;
     private final StringRedisTemplate redis;
     private final VisitStatsBatchWriter writer;
+    private final VisitStatsMetrics metrics;
 
     @Value("${short-link.stats.retry-idle-ms:30000}")
     private long retryIdleMillis;
@@ -126,16 +131,23 @@ public class ShortLinkStatsSaveConsumer {
     private void retryPending() {
         Duration idle = Duration.ofMillis(retryIdleMillis);
         var stream = redis.<String, String>opsForStream();
+        Range<String> range = pendingCursor == null ? Range.unbounded()
+                : Range.rightUnbounded(Range.Bound.exclusive(pendingCursor));
         var pending = stream.pending(SHORT_LINK_STATS_STREAM_TOPIC_KEY, SHORT_LINK_STATS_STREAM_GROUP_KEY,
-                Range.unbounded(), 50, idle);
+                range, PENDING_PAGE_SIZE, idle);
         if (pending == null || pending.isEmpty()) {
+            pendingCursor = null;
             return;
         }
+        // Rotate after each full page so recently reclaimed or failing entries cannot monopolize the head.
+        pendingCursor = pending.size() == PENDING_PAGE_SIZE
+                ? pending.get(PENDING_PAGE_SIZE - 1).getId().getValue() : null;
         Map<RecordId, Long> attempts = new LinkedHashMap<>();
         pending.forEach(entry -> attempts.put(entry.getId(), entry.getTotalDeliveryCount() + 1));
         var claimed = stream.claim(SHORT_LINK_STATS_STREAM_TOPIC_KEY, SHORT_LINK_STATS_STREAM_GROUP_KEY,
                 consumerName, idle, attempts.keySet().toArray(RecordId[]::new));
         if (claimed != null && !claimed.isEmpty()) {
+            metrics.reclaimed.increment(claimed.size());
             process(claimed, attempts);
         }
     }
@@ -200,6 +212,8 @@ public class ShortLinkStatsSaveConsumer {
     }
 
     private void persistUnderReadLocks(List<Visit> visits) {
+        long started = System.nanoTime();
+        Timer outcome = metrics.lockFailedBatch;
         long owner = Thread.currentThread().getId();
         List<ReadLock> locks = new ArrayList<>();
         try {
@@ -209,7 +223,9 @@ public class ShortLinkStatsSaveConsumer {
             }
             CompletableFuture.allOf(locks.stream().map(ReadLock::acquired)
                     .toArray(CompletableFuture[]::new)).join();
+            outcome = metrics.databaseFailedBatch;
             writer.persist(visits);
+            outcome = metrics.committedBatch;
         } finally {
             CompletableFuture.allOf(locks.stream().map(held -> held.acquired().handle((ignored, error) -> error == null)
                     .thenCompose(acquired -> acquired ? held.lock().unlockAsync(owner) : CompletableFuture.completedFuture(null))
@@ -217,6 +233,7 @@ public class ShortLinkStatsSaveConsumer {
                         log.warn("Could not release statistics read lock {}", held.lock().getName(), error);
                         return null;
                     })).toArray(CompletableFuture[]::new)).join();
+            metrics.recordBatch(outcome, started, visits.size());
         }
     }
 
@@ -224,13 +241,25 @@ public class ShortLinkStatsSaveConsumer {
         List<String> args = new ArrayList<>(visits.size() + 1);
         args.add(SHORT_LINK_STATS_STREAM_GROUP_KEY);
         visits.forEach(visit -> args.add(visit.id()));
-        redis.execute(ACKNOWLEDGE, List.of(SHORT_LINK_STATS_STREAM_TOPIC_KEY), args.toArray(String[]::new));
+        try {
+            Long acknowledged = redis.execute(ACKNOWLEDGE, List.of(SHORT_LINK_STATS_STREAM_TOPIC_KEY),
+                    args.toArray(String[]::new));
+            if (acknowledged != null && acknowledged > 0) {
+                metrics.recordAcknowledgement();
+            }
+        } catch (RuntimeException ex) {
+            metrics.acknowledgementFailures.increment();
+            throw ex;
+        }
     }
 
     private void deadLetter(String id, String reason, String payload) {
-        redis.execute(DEAD_LETTER, List.of(SHORT_LINK_STATS_STREAM_TOPIC_KEY, SHORT_LINK_STATS_DEAD_LETTER_KEY),
+        Long moved = redis.execute(DEAD_LETTER, List.of(SHORT_LINK_STATS_STREAM_TOPIC_KEY, SHORT_LINK_STATS_DEAD_LETTER_KEY),
                 SHORT_LINK_STATS_STREAM_GROUP_KEY, id, reason, payload == null ? "" : payload);
-        log.warn("Moved statistics Stream entry {} to dead letter storage ({})", id, reason);
+        if (moved != null && moved > 0) {
+            ("invalid-payload".equals(reason) ? metrics.invalidPayload : metrics.exhausted).increment();
+            log.warn("Moved statistics Stream entry {} to dead letter storage ({})", id, reason);
+        }
     }
 
     private static ShortLinkStatsRecordDTO parse(String payload) {

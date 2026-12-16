@@ -21,7 +21,6 @@ package io.github.qyl66.linkstamp.project.service.impl;
 
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.lang.UUID;
-import cn.hutool.core.text.StrBuilder;
 import cn.hutool.core.util.StrUtil;
 import com.alibaba.fastjson2.JSON;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -50,7 +49,6 @@ import io.github.qyl66.linkstamp.project.dto.resp.ShortLinkGroupCountQueryRespDT
 import io.github.qyl66.linkstamp.project.dto.resp.ShortLinkPageRespDTO;
 import io.github.qyl66.linkstamp.project.mq.producer.ShortLinkStatsSaveProducer;
 import io.github.qyl66.linkstamp.project.service.ShortLinkService;
-import io.github.qyl66.linkstamp.project.toolkit.HashUtil;
 import io.github.qyl66.linkstamp.project.toolkit.LinkUtil;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
@@ -73,6 +71,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
@@ -90,8 +89,6 @@ import static io.github.qyl66.linkstamp.project.common.constant.RedisKeyConstant
 import static io.github.qyl66.linkstamp.project.common.constant.RedisKeyConstant.LOCK_GID_UPDATE_KEY;
 import static io.github.qyl66.linkstamp.project.common.constant.RedisKeyConstant.LOCK_GOTO_SHORT_LINK_KEY;
 import static io.github.qyl66.linkstamp.project.common.constant.RedisKeyConstant.SHORT_LINK_CREATE_LOCK_KEY;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * 短链接接口实现层
@@ -102,7 +99,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLinkDO> implements ShortLinkService {
 
     private static final Pattern CUSTOM_CODE_PATTERN = Pattern.compile("[a-z][a-z0-9]{2,7}");
+    private static final Pattern AUTO_CODE_PATTERN = Pattern.compile("[a-zA-Z0-9]{1,8}");
     private static final Set<String> RESERVED_CODES = Set.of("api", "page", "actuator", "error");
+    private static final int MAX_AUTO_CANDIDATES = 11;
 
     private final RBloomFilter<String> shortUriCreateCachePenetrationBloomFilter;
     private final ShortLinkGotoMapper shortLinkGotoMapper;
@@ -111,11 +110,13 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
     private final ShortLinkStatsSaveProducer shortLinkStatsSaveProducer;
     private final PlatformTransactionManager transactionManager;
     private final GotoDomainWhiteListConfiguration gotoDomainWhiteListConfiguration;
+    private final RedirectCacheCoordinator redirectCache;
+    private final BloomNegativeLookupBudget bloomNegativeLookupBudget;
+    private final ShortCodeGenerator shortCodeGenerator;
 
     @Value("${short-link.domain.default}")
     private String createShortLinkDefaultDomain;
 
-    @Transactional(rollbackFor = Exception.class)
     @Override
     public ShortLinkCreateRespDTO createShortLink(ShortLinkCreateReqDTO requestParam) {
         verificationWhitelist(requestParam.getOriginUrl());
@@ -123,11 +124,46 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         if (customCode != null && (!CUSTOM_CODE_PATTERN.matcher(customCode).matches() || RESERVED_CODES.contains(customCode))) {
             throw new ClientException("短码须为 3–8 位小写字母或数字，以字母开头，且不能使用系统保留字");
         }
-        String shortLinkSuffix = customCode == null ? generateSuffix(requestParam) : customCode;
-        String fullShortUrl = StrBuilder.create(createShortLinkDefaultDomain)
-                .append("/")
-                .append(shortLinkSuffix)
-                .toString();
+        return createWithCandidates(requestParam, customCode, false);
+    }
+
+    @Override
+    public ShortLinkCreateRespDTO createShortLinkByLock(ShortLinkCreateReqDTO requestParam) {
+        if (StrUtil.isNotBlank(requestParam.getCustomCode())) {
+            throw new ClientException("自定义短码请使用单条创建接口");
+        }
+        verificationWhitelist(requestParam.getOriginUrl());
+        return createWithCandidates(requestParam, null, true);
+    }
+
+    private ShortLinkCreateRespDTO createWithCandidates(ShortLinkCreateReqDTO requestParam, String customCode,
+                                                       boolean useGlobalLock) {
+        TransactionTemplate attempt = new TransactionTemplate(transactionManager);
+        attempt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        for (int i = 0; i < MAX_AUTO_CANDIDATES; i++) {
+            String suffix = customCode == null ? shortCodeGenerator.next(requestParam.getOriginUrl()) : customCode;
+            String fullShortUrl = createShortLinkDefaultDomain + "/" + suffix;
+            if (customCode == null && (!AUTO_CODE_PATTERN.matcher(suffix).matches() || RESERVED_CODES.contains(suffix)
+                    || (!useGlobalLock && shortUriCreateCachePenetrationBloomFilter.contains(fullShortUrl)))) {
+                continue;
+            }
+            try {
+                return attempt.execute(status -> {
+                    if (useGlobalLock) {
+                        RedirectCacheCoordinator.holdUntilCompletion(redissonClient.getLock(SHORT_LINK_CREATE_LOCK_KEY));
+                    }
+                    return writeShortLink(requestParam, suffix, fullShortUrl);
+                });
+            } catch (ShortCodeConflict ex) {
+                if (customCode != null) {
+                    throw new ClientException("该短码已被占用，请换一个");
+                }
+            }
+        }
+        throw new ServiceException("短链接频繁生成，请稍后再试");
+    }
+
+    private ShortLinkCreateRespDTO writeShortLink(ShortLinkCreateReqDTO requestParam, String suffix, String fullShortUrl) {
         ShortLinkDO shortLinkDO = ShortLinkDO.builder()
                 .domain(createShortLinkDefaultDomain)
                 .originUrl(requestParam.getOriginUrl())
@@ -136,7 +172,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                 .validDateType(requestParam.getValidDateType())
                 .validDate(requestParam.getValidDate())
                 .describe(requestParam.getDescribe())
-                .shortUri(shortLinkSuffix)
+                .shortUri(suffix)
                 .enableStatus(0)
                 .totalPv(0)
                 .totalUv(0)
@@ -148,23 +184,20 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                 .fullShortUrl(fullShortUrl)
                 .gid(requestParam.getGid())
                 .build();
-        lockUntilCompletion(redissonClient.getLock(String.format(LOCK_GOTO_SHORT_LINK_KEY, fullShortUrl)));
+        redirectCache.lockForChange(fullShortUrl);
         try {
             baseMapper.insert(shortLinkDO);
+        } catch (DuplicateKeyException ex) {
+            throw classifyCreateDuplicate(ex, "idx_unique_full-short-url");
+        }
+        try {
             shortLinkGotoMapper.insert(linkGotoDO);
         } catch (DuplicateKeyException ex) {
-            if (customCode != null) {
-                throw new ClientException("该短码已被占用，请换一个");
-            }
-            // 首先判断是否存在布隆过滤器，如果不存在直接新增
-            if (!shortUriCreateCachePenetrationBloomFilter.contains(fullShortUrl)) {
-                shortUriCreateCachePenetrationBloomFilter.add(fullShortUrl);
-            }
-            throw new ServiceException(String.format("短链接：%s 生成重复", fullShortUrl));
+            throw classifyCreateDuplicate(ex, "idx_full_short_url");
         }
         // The Bloom filter can tolerate a false positive if the transaction rolls back.
         shortUriCreateCachePenetrationBloomFilter.add(fullShortUrl);
-        stringRedisTemplate.delete(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, fullShortUrl));
+        redirectCache.invalidate(fullShortUrl);
         return ShortLinkCreateRespDTO.builder()
                 .fullShortUrl("http://" + shortLinkDO.getFullShortUrl())
                 .originUrl(requestParam.getOriginUrl())
@@ -172,70 +205,22 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                 .build();
     }
 
-    private void lockUntilCompletion(RLock lock) {
-        lock.lock();
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCompletion(int status) {
-                lock.unlock();
+    private static RuntimeException classifyCreateDuplicate(DuplicateKeyException exception, String index) {
+        // MySQL reports either 'index' or 'table.index'; parent exceptions also contain the SQL text.
+        Pattern key = Pattern.compile("'(?:(?:[a-zA-Z0-9_]+)\\.)?" + Pattern.quote(index) + "'$");
+        for (Throwable cause = exception.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && sql.getErrorCode() == 1062
+                    && sql.getMessage() != null && key.matcher(sql.getMessage()).find()) {
+                return new ShortCodeConflict(exception);
             }
-        });
+        }
+        return exception;
     }
 
-    @Override
-    public ShortLinkCreateRespDTO createShortLinkByLock(ShortLinkCreateReqDTO requestParam) {
-        if (StrUtil.isNotBlank(requestParam.getCustomCode())) {
-            throw new ClientException("自定义短码请使用单条创建接口");
+    private static class ShortCodeConflict extends RuntimeException {
+        private ShortCodeConflict(DuplicateKeyException cause) {
+            super(cause);
         }
-        verificationWhitelist(requestParam.getOriginUrl());
-        String fullShortUrl;
-        RLock lock = redissonClient.getLock(SHORT_LINK_CREATE_LOCK_KEY);
-        lock.lock();
-        try {
-            String shortLinkSuffix = generateSuffixByLock(requestParam);
-            fullShortUrl = StrBuilder.create(createShortLinkDefaultDomain)
-                    .append("/")
-                    .append(shortLinkSuffix)
-                    .toString();
-            ShortLinkDO shortLinkDO = ShortLinkDO.builder()
-                    .domain(createShortLinkDefaultDomain)
-                    .originUrl(requestParam.getOriginUrl())
-                    .gid(requestParam.getGid())
-                    .createdType(requestParam.getCreatedType())
-                    .validDateType(requestParam.getValidDateType())
-                    .validDate(requestParam.getValidDate())
-                    .describe(requestParam.getDescribe())
-                    .shortUri(shortLinkSuffix)
-                    .enableStatus(0)
-                    .totalPv(0)
-                    .totalUv(0)
-                    .totalUip(0)
-                    .delTime(0L)
-                    .fullShortUrl(fullShortUrl)
-                    .build();
-            ShortLinkGotoDO linkGotoDO = ShortLinkGotoDO.builder()
-                    .fullShortUrl(fullShortUrl)
-                    .gid(requestParam.getGid())
-                    .build();
-            try {
-                baseMapper.insert(shortLinkDO);
-                shortLinkGotoMapper.insert(linkGotoDO);
-            } catch (DuplicateKeyException ex) {
-                throw new ServiceException(String.format("短链接：%s 生成重复", fullShortUrl));
-            }
-            stringRedisTemplate.opsForValue().set(
-                    String.format(GOTO_SHORT_LINK_KEY, fullShortUrl),
-                    requestParam.getOriginUrl(),
-                    LinkUtil.getLinkCacheValidTime(requestParam.getValidDate()), TimeUnit.MILLISECONDS
-            );
-        } finally {
-            lock.unlock();
-        }
-        return ShortLinkCreateRespDTO.builder()
-                .fullShortUrl("http://" + fullShortUrl)
-                .originUrl(requestParam.getOriginUrl())
-                .gid(requestParam.getGid())
-                .build();
     }
 
     @Override
@@ -245,15 +230,13 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         if (originUrls == null || describes == null || originUrls.size() != describes.size()) {
             throw new ClientException("链接和描述的数量必须一致");
         }
-        TransactionTemplate itemTransaction = new TransactionTemplate(transactionManager);
-        itemTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         List<ShortLinkBaseInfoRespDTO> result = new ArrayList<>();
         for (int i = 0; i < originUrls.size(); i++) {
             ShortLinkCreateReqDTO shortLinkCreateReqDTO = BeanUtil.toBean(requestParam, ShortLinkCreateReqDTO.class);
             shortLinkCreateReqDTO.setOriginUrl(originUrls.get(i));
             shortLinkCreateReqDTO.setDescribe(describes.get(i));
             try {
-                ShortLinkCreateRespDTO shortLink = itemTransaction.execute(status -> createShortLink(shortLinkCreateReqDTO));
+                ShortLinkCreateRespDTO shortLink = createShortLink(shortLinkCreateReqDTO);
                 ShortLinkBaseInfoRespDTO linkBaseInfoRespDTO = ShortLinkBaseInfoRespDTO.builder()
                         .fullShortUrl(shortLink.getFullShortUrl())
                         .originUrl(shortLink.getOriginUrl())
@@ -274,6 +257,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
     @Override
     public void updateShortLink(ShortLinkUpdateReqDTO requestParam) {
         verificationWhitelist(requestParam.getOriginUrl());
+        redirectCache.lockForChange(requestParam.getFullShortUrl());
         LambdaQueryWrapper<ShortLinkDO> queryWrapper = Wrappers.lambdaQuery(ShortLinkDO.class)
                 .eq(ShortLinkDO::getGid, requestParam.getOriginGid())
                 .eq(ShortLinkDO::getFullShortUrl, requestParam.getFullShortUrl())
@@ -283,7 +267,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         if (movingGroup) {
             RReadWriteLock readWriteLock = redissonClient.getReadWriteLock(
                     String.format(LOCK_GID_UPDATE_KEY, requestParam.getFullShortUrl()));
-            lockUntilCompletion(readWriteLock.writeLock());
+            RedirectCacheCoordinator.holdUntilCompletion(readWriteLock.writeLock());
             queryWrapper.last("FOR UPDATE");
         }
         ShortLinkDO hasShortLinkDO = baseMapper.selectOne(queryWrapper);
@@ -347,16 +331,10 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
             shortLinkGotoDO.setGid(requestParam.getGid());
             shortLinkGotoMapper.insert(shortLinkGotoDO);
         }
-        if (!Objects.equals(hasShortLinkDO.getValidDateType(), requestParam.getValidDateType())
+        if (movingGroup || !Objects.equals(hasShortLinkDO.getValidDateType(), requestParam.getValidDateType())
                 || !Objects.equals(hasShortLinkDO.getValidDate(), requestParam.getValidDate())
                 || !Objects.equals(hasShortLinkDO.getOriginUrl(), requestParam.getOriginUrl())) {
-            stringRedisTemplate.delete(String.format(GOTO_SHORT_LINK_KEY, requestParam.getFullShortUrl()));
-            Date currentDate = new Date();
-            if (hasShortLinkDO.getValidDate() != null && hasShortLinkDO.getValidDate().before(currentDate)) {
-                if (Objects.equals(requestParam.getValidDateType(), VailDateTypeEnum.PERMANENT.getType()) || requestParam.getValidDate().after(currentDate)) {
-                    stringRedisTemplate.delete(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, requestParam.getFullShortUrl()));
-                }
-            }
+            redirectCache.invalidate(requestParam.getFullShortUrl());
         }
     }
 
@@ -399,11 +377,6 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
             ((HttpServletResponse) response).sendRedirect(originalLink);
             return;
         }
-        boolean contains = shortUriCreateCachePenetrationBloomFilter.contains(fullShortUrl);
-        if (!contains) {
-            ((HttpServletResponse) response).sendRedirect("/page/notfound");
-            return;
-        }
         String gotoIsNullShortLink = stringRedisTemplate.opsForValue().get(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, fullShortUrl));
         if (StrUtil.isNotBlank(gotoIsNullShortLink)) {
             ((HttpServletResponse) response).sendRedirect("/page/notfound");
@@ -423,10 +396,19 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                 ((HttpServletResponse) response).sendRedirect("/page/notfound");
                 return;
             }
+            if (!bloomMayContain(fullShortUrl)) {
+                long retryAfter = bloomNegativeLookupBudget.retryAfterSeconds();
+                if (retryAfter > 0) {
+                    HttpServletResponse http = (HttpServletResponse) response;
+                    http.setHeader("Retry-After", Long.toString(retryAfter));
+                    http.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+                    return;
+                }
+            }
             LambdaQueryWrapper<ShortLinkGotoDO> linkGotoQueryWrapper = Wrappers.lambdaQuery(ShortLinkGotoDO.class)
                     .eq(ShortLinkGotoDO::getFullShortUrl, fullShortUrl);
             ShortLinkGotoDO shortLinkGotoDO = shortLinkGotoMapper.selectOne(linkGotoQueryWrapper);
-            if (shortLinkGotoDO == null) {
+            if (shortLinkGotoDO == null || !fullShortUrl.equals(shortLinkGotoDO.getFullShortUrl())) {
                 stringRedisTemplate.opsForValue().set(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, fullShortUrl), "-", 30, TimeUnit.MINUTES);
                 ((HttpServletResponse) response).sendRedirect("/page/notfound");
                 return;
@@ -437,7 +419,8 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
                     .eq(ShortLinkDO::getDelFlag, 0)
                     .eq(ShortLinkDO::getEnableStatus, 0);
             ShortLinkDO shortLinkDO = baseMapper.selectOne(queryWrapper);
-            if (shortLinkDO == null || (shortLinkDO.getValidDate() != null && shortLinkDO.getValidDate().before(new Date()))) {
+            if (shortLinkDO == null || !fullShortUrl.equals(shortLinkDO.getFullShortUrl())
+                    || (shortLinkDO.getValidDate() != null && shortLinkDO.getValidDate().before(new Date()))) {
                 stringRedisTemplate.opsForValue().set(String.format(GOTO_IS_NULL_SHORT_LINK_KEY, fullShortUrl), "-", 30, TimeUnit.MINUTES);
                 ((HttpServletResponse) response).sendRedirect("/page/notfound");
                 return;
@@ -451,6 +434,17 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
             ((HttpServletResponse) response).sendRedirect(shortLinkDO.getOriginUrl());
         } finally {
             lock.unlock();
+        }
+    }
+
+    private boolean bloomMayContain(String fullShortUrl) {
+        try {
+            return shortUriCreateCachePenetrationBloomFilter.contains(fullShortUrl);
+        } catch (IllegalStateException e) {
+            if ("Bloom filter is not initialized!".equals(e.getMessage())) {
+                return false;
+            }
+            throw e;
         }
     }
 
@@ -492,47 +486,6 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         } catch (RuntimeException ex) {
             log.warn("访问统计未能写入 Redis Stream", ex);
         }
-    }
-
-    private String generateSuffix(ShortLinkCreateReqDTO requestParam) {
-        int customGenerateCount = 0;
-        String shorUri;
-        while (true) {
-            if (customGenerateCount > 10) {
-                throw new ServiceException("短链接频繁生成，请稍后再试");
-            }
-            String originUrl = requestParam.getOriginUrl();
-            originUrl += UUID.randomUUID().toString();
-            shorUri = HashUtil.hashToBase62(originUrl);
-            if (!shortUriCreateCachePenetrationBloomFilter.contains(createShortLinkDefaultDomain + "/" + shorUri)) {
-                break;
-            }
-            customGenerateCount++;
-        }
-        return shorUri;
-    }
-
-    private String generateSuffixByLock(ShortLinkCreateReqDTO requestParam) {
-        int customGenerateCount = 0;
-        String shorUri;
-        while (true) {
-            if (customGenerateCount > 10) {
-                throw new ServiceException("短链接频繁生成，请稍后再试");
-            }
-            String originUrl = requestParam.getOriginUrl();
-            originUrl += UUID.randomUUID().toString();
-            shorUri = HashUtil.hashToBase62(originUrl);
-            LambdaQueryWrapper<ShortLinkDO> queryWrapper = Wrappers.lambdaQuery(ShortLinkDO.class)
-                    .eq(ShortLinkDO::getGid, requestParam.getGid())
-                    .eq(ShortLinkDO::getFullShortUrl, createShortLinkDefaultDomain + "/" + shorUri)
-                    .eq(ShortLinkDO::getDelFlag, 0);
-            ShortLinkDO shortLinkDO = baseMapper.selectOne(queryWrapper);
-            if (shortLinkDO == null) {
-                break;
-            }
-            customGenerateCount++;
-        }
-        return shorUri;
     }
 
     private void verificationWhitelist(String originUrl) {

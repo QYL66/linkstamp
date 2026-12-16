@@ -76,7 +76,7 @@ public interface ShortLinkActualRemoteService {
      * @param requestParam 修改短链接请求参数
      */
     @PostMapping("/api/short-link/v1/update")
-    void updateShortLink(@RequestBody ShortLinkUpdateReqDTO requestParam);
+    Result<Void> updateShortLink(@RequestBody ShortLinkUpdateReqDTO requestParam);
 
     /**
      * 分页查询短链接
@@ -117,7 +117,7 @@ public interface ShortLinkActualRemoteService {
      * @param requestParam 请求参数
      */
     @PostMapping("/api/short-link/v1/recycle-bin/save")
-    void saveRecycleBin(@RequestBody RecycleBinSaveReqDTO requestParam);
+    Result<Void> saveRecycleBin(@RequestBody RecycleBinSaveReqDTO requestParam);
 
     /**
      * 分页查询回收站短链接
@@ -138,7 +138,7 @@ public interface ShortLinkActualRemoteService {
      * @param requestParam 短链接恢复请求参数
      */
     @PostMapping("/api/short-link/v1/recycle-bin/recover")
-    void recoverRecycleBin(@RequestBody RecycleBinRecoverReqDTO requestParam);
+    Result<Void> recoverRecycleBin(@RequestBody RecycleBinRecoverReqDTO requestParam);
 
     /**
      * 移除短链接
@@ -146,7 +146,7 @@ public interface ShortLinkActualRemoteService {
      * @param requestParam 短链接移除请求参数
      */
     @PostMapping("/api/short-link/v1/recycle-bin/remove")
-    void removeRecycleBin(@RequestBody RecycleBinRemoveReqDTO requestParam);
+    Result<Void> removeRecycleBin(@RequestBody RecycleBinRemoveReqDTO requestParam);
 
 
     /**
