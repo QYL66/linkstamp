@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+import re
 import secrets
 import time
 from urllib.error import HTTPError
@@ -213,6 +214,31 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
     assert totals(old_url) == [55, 55, 55] and totals(fresh_url) == [4, 4, 4]
     assert not redis("XRANGE", STREAM, old_ids[-1], old_ids[-1])
 
+    # Contrast the earlier restart with an intentionally pruned marker for one disposable visit.
+    retention_url = create()
+    retention_full = retention_url.removeprefix("http://")
+    before = entries_added()
+    held_ack = proxy.arm((b"EVAL", b"EVALSHA"), GROUP.encode(), "hold-command")
+    try:
+        assert browse(retention_url) == 302
+        held_ack.wait()
+        pending = inspect("XPENDING", STREAM, GROUP, "-", "+", "2")
+        assert len(pending) == 1 and totals(retention_full) == [1, 1, 1], pending
+        retention_id = pending[0][0]
+        if not re.fullmatch(r"\d+-\d+", retention_id) or sql("SELECT DATABASE()") != "linkstamp_regression":
+            raise RuntimeError("Premature pruning fixture requires the isolated schema and a Stream ID")
+        removed = sql(f"DELETE FROM t_link_stats_event WHERE stream_id='{retention_id}'; SELECT ROW_COUNT()")
+        assert removed == "1"
+        assert inspect("XPENDING", STREAM, GROUP, retention_id, retention_id, "1"), "Fixture event no longer pending"
+        restart(held_ack, "aggregation-retention-replacement.log")
+    finally:
+        held_ack.discard = True
+        held_ack.release.set()
+    wait_until(lambda: backlog() == 0 and totals(retention_full) == [2, 2, 2],
+               22, "reclaim after simulated premature pruning")
+    assert entries_added() == before + 1
+    assert sql(f"SELECT COUNT(*) FROM t_link_stats_event WHERE stream_id='{retention_id}'") == "1"
+
     parallel_app()
     dual_url = create().removeprefix("http://")
     first = proxy.arm((b"EVAL", b"EVALSHA"), GROUP.encode(), "hold-command")
@@ -290,6 +316,9 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
             "xadd_reply_timeout": {"status": 302, "actual_stream_delta": 1, "unconfirmed_delta": 1,
                                    "independent_access_daily_total": [2, 2, 2]},
             "restart_before_ack": recovery_samples,
+            "premature_dedupe_pruning": {"redis_entries_added": 1, "pending_when_pruned": 1,
+                                         "before_prune_access_daily_total": [1, 1, 1],
+                                         "after_reclaim_access_daily_total": [2, 2, 2], "dedupe_records_recreated": 1},
             "bad_batch": {"initial_good_rows": 0, "recovered_good_access_daily_total": [1, 1, 1],
                           "exhausted_dead_letter_delta": 1, "malformed_dead_letter_delta": 1},
             "ack_failure": {"errors_delta": 1, "committed_access_daily_total": [1, 1, 1],

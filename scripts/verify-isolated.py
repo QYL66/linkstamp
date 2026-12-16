@@ -288,11 +288,12 @@ def main():
                         args.management_rate_limit, args.first_visit_pilot, args.late_stats_timeline, args.code_case,
                         args.stats_fairness, args.creation_bloom, args.code_retry, args.storage_shape,
                         args.bloom_recovery)):
-                def replace_app(gate):
+                def replace_app(gate, name="aggregation-replacement.log"):
+                    nonlocal app
                     stop(app)
                     gate.discard = True
                     gate.release.set()
-                    start_app("aggregation-replacement.log")
+                    app = start_app(name)
 
                 def diagnose_stats():
                     result = command([sys.executable, str(ROOT / "scripts/diagnose-stats.py"),
