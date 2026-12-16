@@ -294,10 +294,16 @@ def main():
                     gate.release.set()
                     start_app("aggregation-replacement.log")
 
+                def diagnose_stats():
+                    result = command([sys.executable, str(ROOT / "scripts/diagnose-stats.py"),
+                                      "--redis-cli", args.redis_cli, "--redis-port", str(REDIS_PORT),
+                                      "--app-port", str(APP_PORT), "--interval", "0.25", "--stall-after", "1"])
+                    return json.loads(result)
+
                 report["delivery"] = stats_checks(proxy, lambda *argv: command([*redis_cli, *argv]),
                         redis_inspect,
                         sql, GATEWAY_PORT, APP_PORT, replace_app,
-                        lambda: start_app("aggregation-parallel.log", SECOND_APP_PORT), wait_until)
+                        lambda: start_app("aggregation-parallel.log", SECOND_APP_PORT), wait_until, diagnose_stats)
                 if not args.delivery_only:
                     core = [sys.executable, str(ROOT / "scripts/verify-core.py"), "--database", SCHEMA,
                             "--mysql", args.mysql, "--redis-cli", args.redis_cli, "--mysql-port", str(MYSQL_PORT),

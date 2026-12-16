@@ -30,6 +30,17 @@
 
 两实例演练将首个消费者留在 Redis 锁等待状态。第二实例约 3.26 秒后重领同一 Stream ID，交付次数为 2。两实例继续执行后，访问明细、日报、累计和去重各增加 1。Actuator 列出实例内一项固定延迟轮询，配置为 250 ms；该测试实例没有其他注册的 Spring `@Scheduled` 任务。
 
+### 积压诊断复验
+
+`scripts/diagnose-stats.py` 默认为每 5 秒采样，并要求至少观察 30 秒持续积压且没有提交或确认进展，才标记为 `backlog_without_observed_progress`。中途排空、观察到进展或指标重置会重新计时。未知 lag 且 PEL 为空时报告 `unknown_lag`。查询最多 100 条待确认记录，输出的最长 idle 是采样值。提交和确认指标来自指定 Actuator 实例，通过 PEL 和消费组 lag 观察共享队列。
+
+在隔离 MySQL、Redis 和两个应用实例中，将观察窗口缩短到 1 秒。正常空闲和接替实例重领后的采样都是 `empty`。隔离代理卡住提交后的 ACK 时，5 次采样观测到 1 条 pending 且无进展，诊断标记为停滞。接替实例重领后，明细、日报和累计均保持 1 次，去重表只有 1 条记录。默认 30 秒规则另外通过纯逻辑自检覆盖，应用故障注入使用 1 秒窗口。
+
+```powershell
+python scripts/diagnose-stats.py --self-check
+python scripts/verify-isolated.py --delivery-only --out "$env:TEMP/linkstamp-delivery-recheck"
+```
+
 历史短码可先用只读 SQL 查找折叠后相同、原始大小写不同的路由和有风险的列排序规则。名单输出 URL 的 SHA-256 而非原始短码。若进一步调整统计表排序规则，应先用同样大小写的历史路由快照核对别名、已有日报与分片归属，再验证新索引和历史记录的迁移，不改变已发出的短码。[只读审计](../scripts/audit-short-code-case.sql)
 
 增补了按折叠 URL 哈希和日期范围运行的[只读历史回算](../scripts/reconcile-short-code-history.sql)。旧版实访副本的合并日报保存了 2 次访问。按原始短码回算后，两条链接各为 `PV 1 / UV 1 / 独立 IP 1`。回算前后，原始明细和聚合表的摘要一致。

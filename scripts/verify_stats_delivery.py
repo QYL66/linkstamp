@@ -16,7 +16,7 @@ GROUP = STREAM + ":only-group"
 DEAD = STREAM + ":dead-letter"
 
 
-def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, parallel_app, wait_until):
+def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, parallel_app, wait_until, diagnose_stats):
     api = f"http://127.0.0.1:{gateway_port}/api/short-link/admin/v1"
     metrics_url = f"http://127.0.0.1:{app_port}/actuator/metrics/"
     username = "stats" + secrets.token_hex(4)
@@ -69,6 +69,8 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
                                   f"WHERE full_short_url='{full}'), {pv}").split()))
 
     wait_until(lambda: backlog() == 0, 15, "prior visit drain")
+    idle_diagnosis = diagnose_stats()
+    assert idle_diagnosis["state"] == "empty", idle_diagnosis
     rejected = create()
     before = entries_added()
     failure_before = metric("linkstamp.stats.delivery", "unconfirmed")
@@ -116,6 +118,9 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
         assert totals(full) == [1, 1, 1]
         assert sql(f"SELECT COUNT(*) FROM t_link_stats_event WHERE stream_id='{record_id}'") == "1"
         pending_before = pending_sample()
+        blocked_diagnosis = diagnose_stats()
+        assert blocked_diagnosis["state"] == "backlog_without_observed_progress", blocked_diagnosis
+        assert blocked_diagnosis["second"]["pending"] == 1 and blocked_diagnosis["sample_count"] >= 3
         restart(gate)
     finally:
         gate.discard = True
@@ -126,6 +131,8 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
     consumers = {consumer["name"] for consumer in inspect("XINFO", "CONSUMERS", STREAM, GROUP)}
     assert original_consumer in consumers and len(consumers) >= 2
     assert metric("linkstamp.stats.reclaimed") >= 1 and metric("linkstamp.stats.deduplicated") >= 1
+    drained_diagnosis = diagnose_stats()
+    assert drained_diagnosis["state"] == "empty", drained_diagnosis
     recovery_samples = {"http_status": 302, "pending_before": pending_before,
                         "pending_after": pending_sample(), "consumer_names_observed": len(consumers),
                         "access_daily_total": [1, 1, 1], "dedupe_records": 1}
@@ -279,6 +286,7 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
     assert route(dual_url) == home
 
     return {"rejected_xadd": rejected_result,
+            "backlog_diagnosis": {"idle": idle_diagnosis, "blocked": blocked_diagnosis, "after_recovery": drained_diagnosis},
             "xadd_reply_timeout": {"status": 302, "actual_stream_delta": 1, "unconfirmed_delta": 1,
                                    "independent_access_daily_total": [2, 2, 2]},
             "restart_before_ack": recovery_samples,
