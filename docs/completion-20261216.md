@@ -38,6 +38,12 @@
 
 回算以当日留存明细去重，小时 UV 和独立 IP 按当日首次出现的小时分配。日报 PV 对齐后，仍需结合来源留存范围和时区确认能否恢复其他数据库的历史。
 
+公开复验入口使用 Docker 和 Python 标准库。脚本在无网络、无主机目录挂载的临时 MySQL 8 容器中生成合成访问记录，直接运行上述 SQL，核对按大小写和小时分账、跨天去重、缺失标识、留存不足、日报缺失以及非法日期和哈希。查询前后核对明细和聚合表摘要，最后删除临时容器。命令只打印校验汇总。[验证脚本](../scripts/verify-history-reconciliation.py)
+
+```text
+python scripts/verify-history-reconciliation.py
+```
+
 ## 复跑
 
 ```powershell

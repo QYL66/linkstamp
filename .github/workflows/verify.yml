@@ -17,6 +17,7 @@ jobs:
           python-version: '3.13'
       - run: python scripts/check-benchmark.py
       - run: python scripts/diagnose-stats.py --self-check
+      - run: python scripts/verify-history-reconciliation.py
       - run: mvn -B -pl aggregation,gateway -am -Dmaven.jar.forceCreation=true -DskipTests package
   dashboard:
     runs-on: ubuntu-latest
