@@ -40,6 +40,9 @@ public class ShortLinkStatsRecordDTO {
      */
     private String fullShortUrl;
 
+    /** Stable identity created once for one HTTP visit. */
+    private String eventId;
+
     /**
      * 访问用户IP
      */

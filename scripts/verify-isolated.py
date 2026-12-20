@@ -97,13 +97,15 @@ def main():
     parser.add_argument("--fairness-max-old-s", type=float,
                         help="Fail the fairness fixture if an old healthy cohort exceeds this time")
     parser.add_argument("--dashboard-chrome", type=Path, help="Also exercise the built console in headless Chrome")
-    parser.add_argument("--jmeter-rate", type=int, choices=(8, 200, 500), default=8)
-    parser.add_argument("--jmeter-steady", type=int, choices=(8, 15, 30, 60), default=8)
+    parser.add_argument("--jmeter-rate", type=int, default=8)
+    parser.add_argument("--jmeter-steady", type=int, default=8)
     parser.add_argument("--jmeter-shape", choices=("80/20", "single-95"), default="80/20")
     parser.add_argument("--jmeter-rounds", type=int, choices=(1, 3), default=1)
     parser.add_argument("--stats-batch-size", type=int, choices=(32, 128), default=128)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--cache-only", action="store_true")
+    selection.add_argument("--ladder-jmeter", type=Path, help="Run the localhost throughput ladder")
+    parser.add_argument("--ladder-rates", type=int, nargs="+", default=[100, 250, 500, 750, 1000])
     selection.add_argument("--pilot-jmeter", type=Path, help="Run only the small localhost JMeter pilot")
     selection.add_argument("--visitor-dashboard", choices=("legacy", "fixed"), help="Run only visitor/dashboard checks")
     selection.add_argument("--cold-redirect", choices=("legacy", "fixed"), help="Run only creation and Bloom checks")
@@ -118,6 +120,11 @@ def main():
     selection.add_argument("--stats-fairness", action="store_true", help="Run the sustained arrival and pending fairness fixture")
     selection.add_argument("--creation-bloom", action="store_true", help="Run the candidate Bloom cost benchmark")
     args = parser.parse_args()
+    if args.pilot_jmeter and (args.jmeter_rate not in (8, 200, 500) or args.jmeter_steady not in (8, 15, 30, 60)):
+        parser.error("Pilot uses the original supported rate and duration options")
+    if args.ladder_jmeter and (not 60 <= args.jmeter_steady <= 300 or args.ladder_rates != sorted(set(args.ladder_rates))
+            or not all(1 <= rate <= 1000 for rate in args.ladder_rates)):
+        parser.error("Ladder needs 60–300 seconds and ascending, distinct rates from 1 to 1000")
     if args.dashboard_chrome and args.visitor_dashboard != "fixed":
         parser.error("--dashboard-chrome requires --visitor-dashboard fixed")
     started = time.monotonic()
@@ -153,12 +160,26 @@ def main():
             command([*mysql, "-e", f"CREATE DATABASE {SCHEMA} CHARACTER SET utf8mb4"])
             command([*mysql, SCHEMA], schema_sql.read_bytes())
             report["mysql_version"] = sql("SELECT VERSION()")
+            if args.delivery_only:
+                sql("DROP TABLE t_link_stats_event; CREATE TABLE t_link_stats_event "
+                    "(stream_id varchar(64) PRIMARY KEY) ENGINE=InnoDB; "
+                    "INSERT INTO t_link_stats_event VALUES ('1-0');")
+                migration = ROOT / "resources/database/migrate-stats-event-identity.sql"
+                command([*mysql, SCHEMA], migration.read_bytes())
+                assert sql("SELECT event_id FROM t_link_stats_event") == "legacy:short-link:stats-stream:1-0"
+                assert sql("SELECT COUNT(*) FROM t_link_stats_event_v1_backup") == "1"
+
             def start_redis(directory, filename):
                 return launch(stack, out / filename, [args.redis_server, "--bind", "127.0.0.1", "--port",
                               str(REDIS_PORT), "--dir", str(directory), "--appendonly", "yes", "--appendfsync", "everysec"])
 
             redis_process = start_redis(redis_dir, "redis.log")
             wait_until(lambda: command([*redis_cli, "PING"]) == "PONG", 25, "Redis")
+            nonce = secrets.token_hex(16)
+            assert command([*redis_cli, "SET", "linkstamp:isolated-replay-scope", nonce]) == "OK"
+            marker = out / "active-replay-scope.json"
+            marker.write_text(json.dumps({"port": REDIS_PORT, "nonce": nonce}), encoding="utf8")
+            stack.callback(marker.unlink, missing_ok=True)
             report["redis_version"] = next(line for line in command([*redis_cli, "INFO", "server"]).splitlines()
                                            if line.startswith("redis_version:")).split(":", 1)[1]
             proxy = stack.enter_context(race.RedisProxy(PROXY_PORT, REDIS_PORT))
@@ -175,7 +196,7 @@ def main():
                    "SHORTLINK_REDIS_HOST": "127.0.0.1", "SHORTLINK_REDIS_PORT": str(PROXY_PORT),
                    "SHORTLINK_DOMAIN": f"127.0.0.1:{APP_PORT}", "SHORTLINK_AMAP_KEY": "",
                    "SHORTLINK_AGGREGATION_URL": f"http://127.0.0.1:{APP_PORT}"}
-            common = ["java", "-Xmx512m", "-Duser.timezone=Asia/Shanghai", "-Dfile.encoding=UTF-8", "-jar"]
+            common = ["java", f"-Dcsp.sentinel.log.dir={out.as_posix()}", "-Xmx512m", "-Duser.timezone=Asia/Shanghai", "-Dfile.encoding=UTF-8", "-jar"]
             app_command = common + [str(args.aggregation.resolve())]
             if args.code_retry:
                 app_command = common[:-1] + fixture_command(out, args.aggregation.resolve())
@@ -276,15 +297,16 @@ def main():
 
                 report["visitor_dashboard"] = visitor_dashboard(sql, redis_fixture, wait_until,
                                                                 GATEWAY_PORT, args.visitor_dashboard, browser)
-            elif args.pilot_jmeter:
-                report["jmeter_pilot"] = run_pilot(ROOT, out, args.pilot_jmeter.resolve(), APP_PORT,
+            elif args.pilot_jmeter or args.ladder_jmeter:
+                report["jmeter_pilot"] = run_pilot(ROOT, out, (args.pilot_jmeter or args.ladder_jmeter).resolve(), APP_PORT,
                     GATEWAY_PORT, redis_inspect, sql, wait_until, rate=args.jmeter_rate,
-                    steady=args.jmeter_steady, scenario=args.jmeter_shape, seeds=(1001, 2002, 3003)[:args.jmeter_rounds])
+                    steady=args.jmeter_steady, scenario=args.jmeter_shape, seeds=(1001, 2002, 3003)[:args.jmeter_rounds],
+                    ladder=args.ladder_rates if args.ladder_jmeter else None, batch_size=args.stats_batch_size)
                 report["jmeter_pilot"]["stats_batch_size"] = args.stats_batch_size
             elif not args.delivery_only:
                 report["cache_races"] = race.race_checks(proxy, APP_PORT, GATEWAY_PORT,
                     lambda *argv: command([*redis_cli, *argv]), sql, args.expect_cache)
-            if not any((args.cache_only, args.pilot_jmeter, args.visitor_dashboard, args.cold_redirect,
+            if not any((args.cache_only, args.pilot_jmeter, args.ladder_jmeter, args.visitor_dashboard, args.cold_redirect,
                         args.management_rate_limit, args.first_visit_pilot, args.late_stats_timeline, args.code_case,
                         args.stats_fairness, args.creation_bloom, args.code_retry, args.storage_shape,
                         args.bloom_recovery)):
@@ -301,10 +323,17 @@ def main():
                                       "--app-port", str(APP_PORT), "--interval", "0.25", "--stall-after", "1"])
                     return json.loads(result)
 
+                def replay_archived(dead_id, execute):
+                    args_replay = [sys.executable, str(ROOT / "scripts/replay_stats_dead_letter.py"),
+                                   "--runtime", str(out), "--id", dead_id, "--redis-cli", args.redis_cli]
+                    if execute:
+                        args_replay.append("--execute")
+                    return command(args_replay)
+
                 report["delivery"] = stats_checks(proxy, lambda *argv: command([*redis_cli, *argv]),
                         redis_inspect,
                         sql, GATEWAY_PORT, APP_PORT, replace_app,
-                        lambda: start_app("aggregation-parallel.log", SECOND_APP_PORT), wait_until, diagnose_stats)
+                        lambda: start_app("aggregation-parallel.log", SECOND_APP_PORT), wait_until, diagnose_stats, replay_archived)
                 if not args.delivery_only:
                     core = [sys.executable, str(ROOT / "scripts/verify-core.py"), "--database", SCHEMA,
                             "--mysql", args.mysql, "--redis-cli", args.redis_cli, "--mysql-port", str(MYSQL_PORT),
@@ -313,6 +342,8 @@ def main():
                     with (out / "core.log").open("wb") as log:
                         subprocess.run(core, check=True, stdout=log, stderr=subprocess.STDOUT, timeout=160)
                     report["core"] = "core.log"
+        if args.ladder_jmeter and report["jmeter_pilot"]["first_observed_failure"] is not None:
+            raise RuntimeError("An observed ladder point failed the frozen acceptance gates")
         report["result"] = "passed"
     except Exception as error:
         report["error"] = str(error)

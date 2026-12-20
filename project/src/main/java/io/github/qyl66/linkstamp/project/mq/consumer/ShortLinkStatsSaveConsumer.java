@@ -18,6 +18,7 @@
 package io.github.qyl66.linkstamp.project.mq.consumer;
 
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.crypto.digest.DigestUtil;
 import cn.hutool.http.HttpUtil;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONException;
@@ -47,10 +48,13 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -68,6 +72,8 @@ import static io.github.qyl66.linkstamp.project.common.constant.ShortLinkConstan
 @RequiredArgsConstructor
 public class ShortLinkStatsSaveConsumer {
 
+    private static final Pattern STREAM_ID = Pattern.compile("[0-9]{1,20}-[0-9]{1,20}");
+    private static final Pattern EVENT_ID = Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     private static final int MAX_ATTEMPTS = 5;
     private static final int PENDING_PAGE_SIZE = 50;
     private static final DefaultRedisScript<Long> ACKNOWLEDGE = new DefaultRedisScript<>(
@@ -87,7 +93,8 @@ public class ShortLinkStatsSaveConsumer {
     private static final DefaultRedisScript<Long> DEAD_LETTER = new DefaultRedisScript<>(
             """
             if #redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1) == 0 then return 0 end
-            redis.call('XADD', KEYS[2], '*', 'originalId', ARGV[2], 'reason', ARGV[3], 'statsRecord', ARGV[4])
+            redis.call('XADD', KEYS[2], '*', 'originalId', ARGV[2], 'reason', ARGV[3], 'statsRecord', ARGV[4],
+                'sourceStream', KEYS[1], 'eventId', ARGV[5], 'originalStreamId', ARGV[6], 'eventTimeMs', ARGV[7])
             redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
             return redis.call('XDEL', KEYS[1], ARGV[2])
             """, Long.class);
@@ -157,33 +164,43 @@ public class ShortLinkStatsSaveConsumer {
         Map<String, Optional<JSONObject>> locations = new HashMap<>();
         for (var message : messages) {
             String payload = message.getValue().get("statsRecord");
+            String streamId = message.getId().getValue();
             ShortLinkStatsRecordDTO record = parse(payload);
             if (record == null) {
-                deadLetter(message.getId().getValue(), "invalid-payload", payload);
-            } else {
-                JSONObject locale = locations.computeIfAbsent(record.getRemoteAddr(),
-                        ip -> Optional.ofNullable(lookupLocale(ip))).orElse(null);
-                batch.add(new Visit(message.getId().getValue(), record, locale));
+                deadLetter(streamId, "invalid-payload", payload, null);
+                continue;
             }
+            String original = message.getValue().getOrDefault("originalStreamId", streamId);
+            String eventId = eventIdentity(message.getValue(), record, original);
+            if (eventId == null) {
+                deadLetter(streamId, "invalid-identity", payload, null);
+                continue;
+            }
+            JSONObject locale = locations.computeIfAbsent(record.getRemoteAddr(),
+                    ip -> Optional.ofNullable(lookupLocale(ip))).orElse(null);
+            String digest = DigestUtil.sha256Hex(JSON.toJSONString(List.of(record.getFullShortUrl(),
+                    record.getCurrentDate().getTime(), record.getUv(), record.getRemoteAddr())));
+            batch.add(new Visit(streamId, eventId, original, digest, record, locale));
         }
         if (batch.isEmpty()) {
             return;
         }
 
+        Set<String> conflicts;
         try {
-            persistUnderReadLocks(batch);
+            conflicts = persistUnderReadLocks(batch);
         } catch (CompletionException ex) {
             log.warn("Could not acquire route read locks for the statistics batch", ex);
             return;
         } catch (RuntimeException ex) {
-            log.warn("Statistics transaction failed for {} entries starting at {}", batch.size(), batch.get(0).id(), ex);
+            log.warn("Statistics transaction failed for {} entries starting at {}", batch.size(), batch.get(0).streamId(), ex);
             if (!attempts.isEmpty()) {
                 // The first failure rolls the batch back. On redelivery, isolate poison records.
                 recoverIndividually(messages, attempts, batch);
             }
             return;
         }
-        acknowledge(batch);
+        settle(batch, conflicts, messages);
     }
 
     private void recoverIndividually(List<MapRecord<String, String, String>> messages,
@@ -191,27 +208,28 @@ public class ShortLinkStatsSaveConsumer {
         Map<String, MapRecord<String, String, String>> byId = new HashMap<>();
         messages.forEach(message -> byId.put(message.getId().getValue(), message));
         List<Visit> committed = new ArrayList<>();
+        Set<String> conflicts = new HashSet<>();
         for (Visit visit : batch) {
             try {
-                persistUnderReadLocks(List.of(visit));
+                conflicts.addAll(persistUnderReadLocks(List.of(visit)));
                 committed.add(visit);
             } catch (CompletionException ex) {
-                log.warn("Could not acquire the route read lock for Stream entry {}", visit.id(), ex);
+                log.warn("Could not acquire the route read lock for Stream entry {}", visit.streamId(), ex);
             } catch (RuntimeException ex) {
-                var message = byId.get(visit.id());
+                var message = byId.get(visit.streamId());
                 long attempt = attempts.get(message.getId());
-                log.warn("Visit statistics failed for Stream entry {} on attempt {}", visit.id(), attempt, ex);
+                log.warn("Visit statistics failed for Stream entry {} on attempt {}", visit.streamId(), attempt, ex);
                 if (attempt >= MAX_ATTEMPTS) {
-                    deadLetter(visit.id(), ex.getClass().getSimpleName(), message.getValue().get("statsRecord"));
+                    deadLetter(visit.streamId(), ex.getClass().getSimpleName(), message.getValue().get("statsRecord"), visit);
                 }
             }
         }
         if (!committed.isEmpty()) {
-            acknowledge(committed);
+            settle(committed, conflicts, messages);
         }
     }
 
-    private void persistUnderReadLocks(List<Visit> visits) {
+    private Set<String> persistUnderReadLocks(List<Visit> visits) {
         long started = System.nanoTime();
         Timer outcome = metrics.lockFailedBatch;
         long owner = Thread.currentThread().getId();
@@ -224,8 +242,9 @@ public class ShortLinkStatsSaveConsumer {
             CompletableFuture.allOf(locks.stream().map(ReadLock::acquired)
                     .toArray(CompletableFuture[]::new)).join();
             outcome = metrics.databaseFailedBatch;
-            writer.persist(visits);
+            Set<String> conflicts = writer.persist(visits);
             outcome = metrics.committedBatch;
+            return conflicts;
         } finally {
             CompletableFuture.allOf(locks.stream().map(held -> held.acquired().handle((ignored, error) -> error == null)
                     .thenCompose(acquired -> acquired ? held.lock().unlockAsync(owner) : CompletableFuture.completedFuture(null))
@@ -237,10 +256,40 @@ public class ShortLinkStatsSaveConsumer {
         }
     }
 
+    private void settle(List<Visit> batch, Set<String> conflicts, List<MapRecord<String, String, String>> messages) {
+        if (conflicts.isEmpty()) {
+            acknowledge(batch);
+            return;
+        }
+        Map<String, String> payloads = new HashMap<>();
+        messages.forEach(message -> payloads.put(message.getId().getValue(), message.getValue().get("statsRecord")));
+        for (Visit visit : batch) {
+            if (conflicts.contains(visit.streamId())) {
+                deadLetter(visit.streamId(), "identity-conflict", payloads.get(visit.streamId()), visit);
+            }
+        }
+        var accepted = batch.stream().filter(visit -> !conflicts.contains(visit.streamId())).toList();
+        if (!accepted.isEmpty()) {
+            acknowledge(accepted);
+        }
+    }
+
+    private static String eventIdentity(Map<String, String> fields, ShortLinkStatsRecordDTO record, String original) {
+        if (!STREAM_ID.matcher(original).matches()
+                || fields.containsKey("originalStreamId") && !SHORT_LINK_STATS_STREAM_TOPIC_KEY.equals(fields.get("sourceStream"))) {
+            return null;
+        }
+        String provided = record.getEventId();
+        if (provided != null) {
+            return EVENT_ID.matcher(provided).matches() ? provided : null;
+        }
+        return "legacy:" + SHORT_LINK_STATS_STREAM_TOPIC_KEY + ":" + original;
+    }
+
     private void acknowledge(List<Visit> visits) {
         List<String> args = new ArrayList<>(visits.size() + 1);
         args.add(SHORT_LINK_STATS_STREAM_GROUP_KEY);
-        visits.forEach(visit -> args.add(visit.id()));
+        visits.forEach(visit -> args.add(visit.streamId()));
         try {
             Long acknowledged = redis.execute(ACKNOWLEDGE, List.of(SHORT_LINK_STATS_STREAM_TOPIC_KEY),
                     args.toArray(String[]::new));
@@ -253,9 +302,11 @@ public class ShortLinkStatsSaveConsumer {
         }
     }
 
-    private void deadLetter(String id, String reason, String payload) {
+    private void deadLetter(String id, String reason, String payload, Visit visit) {
         Long moved = redis.execute(DEAD_LETTER, List.of(SHORT_LINK_STATS_STREAM_TOPIC_KEY, SHORT_LINK_STATS_DEAD_LETTER_KEY),
-                SHORT_LINK_STATS_STREAM_GROUP_KEY, id, reason, payload == null ? "" : payload);
+                SHORT_LINK_STATS_STREAM_GROUP_KEY, id, reason, payload == null ? "" : payload,
+                visit == null ? "" : visit.eventId(), visit == null ? id : visit.originalStreamId(),
+                visit == null ? "" : Long.toString(visit.record().getCurrentDate().getTime()));
         if (moved != null && moved > 0) {
             ("invalid-payload".equals(reason) ? metrics.invalidPayload : metrics.exhausted).increment();
             log.warn("Moved statistics Stream entry {} to dead letter storage ({})", id, reason);
@@ -264,7 +315,11 @@ public class ShortLinkStatsSaveConsumer {
 
     private static ShortLinkStatsRecordDTO parse(String payload) {
         try {
-            ShortLinkStatsRecordDTO record = payload == null ? null : JSON.parseObject(payload, ShortLinkStatsRecordDTO.class);
+            JSONObject json = payload == null ? null : JSON.parseObject(payload);
+            ShortLinkStatsRecordDTO record = json == null ? null : json.toJavaObject(ShortLinkStatsRecordDTO.class);
+            if (record != null && json.containsKey("eventId") && !(json.get("eventId") instanceof String)) {
+                record.setEventId("");
+            }
             if (record != null && record.getCurrentDate() != null && StrUtil.isNotBlank(record.getUv())
                     && StrUtil.isNotBlank(record.getFullShortUrl()) && StrUtil.isNotBlank(record.getRemoteAddr())) {
                 return record;

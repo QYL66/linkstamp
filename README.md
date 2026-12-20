@@ -9,7 +9,7 @@ GET /{shortCode} → 解析跳转目标 → 尝试 XADD → 302 Location
 
 `Java 17` `Spring Boot 4.0.9` `MySQL 8.0` `Redis Streams` `Vue 3` · [Apache-2.0](LICENSE)
 
-[本机启动](#本机启动) · [系统设计](#系统设计) · [最新复验](docs/completion-20261216.md) · [上游与改动](docs/contributions.md)
+[本机启动](#本机启动) · [系统设计](#系统设计) · [最后一轮验收](docs/final-optimization.md) · [12 月 16 日复验](docs/completion-20261216.md) · [上游与改动](docs/contributions.md)
 
 四访客实测中，区间 UV 为 3，旧看板误报新 1、老 3。修复后为新 2、老 1，与实际明细一致。日期切换与翻页各自校验请求顺序，迟到响应不会覆盖当前结果。[看板前后对账](docs/terminal-verification.md#首轮交付)
 

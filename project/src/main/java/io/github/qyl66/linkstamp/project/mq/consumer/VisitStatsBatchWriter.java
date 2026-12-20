@@ -62,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
@@ -89,19 +90,23 @@ class VisitStatsBatchWriter {
     private final TransactionTemplate transactionTemplate;
     private final VisitStatsMetrics metrics;
 
-    record Visit(String id, ShortLinkStatsRecordDTO record, JSONObject locale) {
+    record Visit(String streamId, String eventId, String originalStreamId, String digest,
+                 ShortLinkStatsRecordDTO record, JSONObject locale) {
         String url() {
             return record.getFullShortUrl();
         }
     }
 
-    void persist(List<Visit> batch) {
+    private record Outcome(int duplicates, Set<String> conflicts) {
+    }
+
+    Set<String> persist(List<Visit> batch) {
         Map<String, List<Visit>> byUrl = new TreeMap<>();
         for (Visit visit : batch) {
             byUrl.computeIfAbsent(visit.url(), ignored -> new ArrayList<>()).add(visit);
         }
         Map<String, String> routes = loadRoutes(byUrl.keySet());
-        Integer duplicates = transactionTemplate.execute(status -> {
+        Outcome result = transactionTemplate.execute(status -> {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
@@ -117,9 +122,8 @@ class VisitStatsBatchWriter {
             });
             return writeBatch(batch, byUrl, routes);
         });
-        if (duplicates != null) {
-            metrics.deduplicated.increment(duplicates);
-        }
+        metrics.deduplicated.increment(result.duplicates());
+        return result.conflicts();
     }
 
     private Map<String, String> loadRoutes(Collection<String> urls) {
@@ -141,7 +145,7 @@ class VisitStatsBatchWriter {
         return routes;
     }
 
-    private int writeBatch(List<Visit> batch, Map<String, List<Visit>> byUrl, Map<String, String> routes) {
+    private Outcome writeBatch(List<Visit> batch, Map<String, List<Visit>> byUrl, Map<String, String> routes) {
         Map<String, Long> rowIds = new HashMap<>();
         // Take current DB locks in URL order before any consistent read establishes a MySQL snapshot.
         // This serializes same-link UV/UIP calculation across consumers sharing a route read lock.
@@ -155,25 +159,48 @@ class VisitStatsBatchWriter {
                 rowIds.put(url, id);
             }
         }
-        Set<String> committed = new HashSet<>(eventMapper.findCommitted(batch.stream().map(Visit::id).toList()));
-        Set<String> fresh = new HashSet<>();
+        Map<String, List<Visit>> byEvent = new TreeMap<>();
         for (Visit visit : batch) {
-            if (!committed.contains(visit.id())) {
-                if (routes.get(visit.url()) == null || rowIds.get(visit.url()) == null) {
-                    throw new IllegalStateException("No target row for statistics event " + visit.id());
-                }
-                fresh.add(visit.id());
+            byEvent.computeIfAbsent(visit.eventId(), ignored -> new ArrayList<>()).add(visit);
+        }
+        String claim = UUID.randomUUID().toString();
+        List<LinkStatsEventMapper.Event> claims = new ArrayList<>();
+        for (var entry : byEvent.entrySet()) {
+            Visit first = entry.getValue().get(0);
+            if (entry.getValue().stream().allMatch(visit -> visit.digest().equals(first.digest()))) {
+                claims.add(new LinkStatsEventMapper.Event(entry.getKey(), first.streamId(), first.digest(), claim));
             }
         }
-        if (fresh.isEmpty()) {
-            return batch.size();
+        if (!claims.isEmpty()) {
+            eventMapper.claimEvents(claims);
+        }
+        Map<String, LinkStatsEventMapper.Event> registered = new HashMap<>();
+        for (var event : eventMapper.lockEvents(List.copyOf(byEvent.keySet()))) {
+            registered.put(event.eventId(), event);
+        }
+        Set<String> fresh = new HashSet<>();
+        Set<String> conflicts = new HashSet<>();
+        for (var entry : byEvent.entrySet()) {
+            var event = registered.get(entry.getKey());
+            for (Visit visit : entry.getValue()) {
+                if (event == null || event.payloadDigest() != null && !event.payloadDigest().equals(visit.digest())) {
+                    conflicts.add(visit.streamId());
+                } else if (claim.equals(event.claimToken())) {
+                    if (routes.get(visit.url()) == null || rowIds.get(visit.url()) == null) {
+                        throw new IllegalStateException("No target row for statistics delivery " + visit.streamId());
+                    }
+                    fresh.add(visit.eventId());
+                }
+            }
         }
 
-        int duplicates = batch.size() - fresh.size();
-        eventMapper.insertEvents(fresh.stream().sorted().toList());
+        int duplicates = batch.size() - fresh.size() - conflicts.size();
+        if (fresh.isEmpty()) {
+            return new Outcome(duplicates, conflicts);
+        }
         Aggregates aggregates = new Aggregates();
         for (var group : byUrl.entrySet()) {
-            List<Visit> visits = group.getValue().stream().filter(visit -> fresh.remove(visit.id())).toList();
+            List<Visit> visits = group.getValue().stream().filter(visit -> fresh.remove(visit.eventId())).toList();
             if (visits.isEmpty()) {
                 continue;
             }
@@ -182,7 +209,7 @@ class VisitStatsBatchWriter {
             shortLinkMapper.incrementStats(routes.get(url), rowIds.get(url), counts.pv, counts.uv, counts.uip);
         }
         flush(aggregates);
-        return duplicates;
+        return new Outcome(duplicates, conflicts);
     }
 
     private Counts aggregateLink(List<Visit> visits, Aggregates aggregates) {
@@ -216,13 +243,13 @@ class VisitStatsBatchWriter {
 
             LocaleValue locale = LocaleValue.from(visit.locale());
             if (locale != null) {
-                String nullableRowId = locale.adcode() == null || locale.province() == null ? visit.id() : null;
+                String nullableRowId = locale.adcode() == null || locale.province() == null ? visit.eventId() : null;
                 aggregates.locales.merge(new Dimension<>(bucket, locale, nullableRowId), 1, Integer::sum);
             }
-            count(aggregates.os, bucket, record.getOs(), visit.id());
-            count(aggregates.browsers, bucket, record.getBrowser(), visit.id());
-            count(aggregates.devices, bucket, record.getDevice(), visit.id());
-            count(aggregates.networks, bucket, record.getNetwork(), visit.id());
+            count(aggregates.os, bucket, record.getOs(), visit.eventId());
+            count(aggregates.browsers, bucket, record.getBrowser(), visit.eventId());
+            count(aggregates.devices, bucket, record.getDevice(), visit.eventId());
+            count(aggregates.networks, bucket, record.getNetwork(), visit.eventId());
 
             LinkAccessLogsDO log = LinkAccessLogsDO.builder()
                     .fullShortUrl(visit.url()).user(record.getUv()).ip(record.getRemoteAddr())

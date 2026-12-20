@@ -21,6 +21,8 @@ package io.github.qyl66.linkstamp.project.mq.producer;
 
 import io.github.qyl66.linkstamp.project.mq.VisitStatsMetrics;
 import lombok.RequiredArgsConstructor;
+import org.springframework.dao.QueryTimeoutException;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
@@ -42,6 +44,15 @@ public class ShortLinkStatsSaveProducer {
      * 发送延迟消费短链接统计
      */
     public void send(Map<String, String> producerMap) {
+        try {
+            append(producerMap);
+        } catch (QueryTimeoutException | RedisConnectionFailureException uncertain) {
+            // The first XADD may already have succeeded; reuse the same serialized event.
+            append(producerMap);
+        }
+    }
+
+    private void append(Map<String, String> producerMap) {
         metrics.deliveryAttempted.increment();
         try {
             if (stringRedisTemplate.opsForStream().add(SHORT_LINK_STATS_STREAM_TOPIC_KEY, producerMap) == null) {
@@ -49,7 +60,6 @@ public class ShortLinkStatsSaveProducer {
             }
             metrics.deliveryConfirmed.increment();
         } catch (RuntimeException ex) {
-            // Redis may already have executed XADD. The redirect caller does not retry.
             metrics.deliveryUnconfirmed.increment();
             throw ex;
         }

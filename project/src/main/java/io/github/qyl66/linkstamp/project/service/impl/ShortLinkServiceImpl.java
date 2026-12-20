@@ -467,6 +467,7 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
         String remoteAddr = LinkUtil.getActualIp(httpRequest);
         return ShortLinkStatsRecordDTO.builder()
                 .fullShortUrl(fullShortUrl)
+                .eventId(java.util.UUID.randomUUID().toString())
                 .uv(visitor)
                 .remoteAddr(remoteAddr)
                 .os(LinkUtil.getOs(httpRequest))
@@ -479,8 +480,10 @@ public class ShortLinkServiceImpl extends ServiceImpl<ShortLinkMapper, ShortLink
 
     @Override
     public void shortLinkStats(ShortLinkStatsRecordDTO statsRecord) {
-        Map<String, String> producerMap = new HashMap<>();
-        producerMap.put("statsRecord", JSON.toJSONString(statsRecord));
+        if (statsRecord.getEventId() == null) {
+            statsRecord.setEventId(java.util.UUID.randomUUID().toString());
+        }
+        Map<String, String> producerMap = Map.of("statsRecord", JSON.toJSONString(statsRecord));
         try {
             shortLinkStatsSaveProducer.send(producerMap);
         } catch (RuntimeException ex) {

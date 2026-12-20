@@ -1174,6 +1174,10 @@ CREATE TABLE `t_user_9`
 
 CREATE TABLE IF NOT EXISTS `t_link_stats_event`
 (
-    `stream_id` varchar(64) NOT NULL,
-    PRIMARY KEY (`stream_id`)
+    `event_id` varchar(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `stream_id` varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `payload_digest` char(64) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL,
+    `claim_token` char(36) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL,
+    PRIMARY KEY (`event_id`),
+    KEY `idx_stats_stream_id` (`stream_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -23,25 +23,33 @@ import org.apache.ibatis.annotations.Select;
 
 import java.util.List;
 
-/** Records the Stream entry ID in the same transaction as its statistics. */
+/** The primary key arbitrates business event ownership within the statistics transaction. */
 public interface LinkStatsEventMapper {
 
-    @Select("SELECT 1 FROM t_link_stats_event LIMIT 1")
-    Integer checkTable();
+    record Event(String eventId, String streamId, String payloadDigest, String claimToken) {
+    }
+
+    @Select("SELECT COUNT(event_id) FROM (SELECT event_id FROM t_link_stats_event LIMIT 1) initialized")
+    int checkTable();
 
     @Select("""
             <script>
-            SELECT stream_id FROM t_link_stats_event WHERE stream_id IN
+            SELECT event_id AS eventId, stream_id AS streamId, payload_digest AS payloadDigest, claim_token AS claimToken
+            FROM t_link_stats_event WHERE event_id IN
             <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            ORDER BY event_id FOR UPDATE
             </script>
             """)
-    List<String> findCommitted(@Param("ids") List<String> ids);
+    List<Event> lockEvents(@Param("ids") List<String> ids);
 
     @Insert("""
             <script>
-            INSERT INTO t_link_stats_event (stream_id) VALUES
-            <foreach collection="ids" item="id" separator=",">(#{id})</foreach>
+            INSERT INTO t_link_stats_event (event_id, stream_id, payload_digest, claim_token) VALUES
+            <foreach collection="rows" item="row" separator=",">
+                (#{row.eventId}, #{row.streamId}, #{row.payloadDigest}, #{row.claimToken})
+            </foreach>
+            ON DUPLICATE KEY UPDATE event_id = t_link_stats_event.event_id
             </script>
             """)
-    void insertEvents(@Param("ids") List<String> ids);
+    void claimEvents(@Param("rows") List<Event> rows);
 }

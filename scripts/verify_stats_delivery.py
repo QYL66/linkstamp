@@ -7,7 +7,8 @@ import re
 import secrets
 import time
 from urllib.error import HTTPError
-from urllib.request import build_opener, urlopen
+from urllib.request import Request, build_opener, urlopen
+from uuid import uuid4
 
 from verify_local_http import NoRedirect, http_json
 
@@ -17,7 +18,7 @@ GROUP = STREAM + ":only-group"
 DEAD = STREAM + ":dead-letter"
 
 
-def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, parallel_app, wait_until, diagnose_stats):
+def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, parallel_app, wait_until, diagnose_stats, replay_archived):
     api = f"http://127.0.0.1:{gateway_port}/api/short-link/admin/v1"
     metrics_url = f"http://127.0.0.1:{app_port}/actuator/metrics/"
     username = "stats" + secrets.token_hex(4)
@@ -34,9 +35,10 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
         return http_json(api + "/create", {"gid": gid, "originUrl": destination, "createdType": 1,
                          "validDateType": 0, "describe": "delivery fixture"}, headers)["fullShortUrl"]
 
-    def browse(url):
+    def browse(url, cookie=None):
+        request = Request(url, headers={"Cookie": cookie} if cookie else {})
         try:
-            with build_opener(NoRedirect()).open(url, timeout=22) as response:
+            with build_opener(NoRedirect()).open(request, timeout=22) as response:
                 raise AssertionError(f"Expected redirect, received {response.status}")
         except HTTPError as response:
             with response:
@@ -99,7 +101,7 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
         finally:
             gate.release.set()
         assert request.result(8) == 302
-    assert entries_added() == before + 1
+    assert entries_added() == before + 2
     assert metric("linkstamp.stats.delivery", "unconfirmed") - failure_before == 1
     wait_until(lambda: backlog() == 0 and totals(uncertain.removeprefix("http://")) == [1, 1, 1],
                20, "write-accepted visit drain")
@@ -138,6 +140,20 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
                         "pending_after": pending_sample(), "consumer_names_observed": len(consumers),
                         "access_daily_total": [1, 1, 1], "dedupe_records": 1}
 
+    touch_url = create()
+    touch_full = touch_url.removeprefix("http://")
+    visit_cookie = "uv=" + str(uuid4())
+    before_touch = int(sql("SELECT COUNT(*) FROM t_link_stats_event"))
+    next_second = int(time.time()) + 1
+    time.sleep(max(0, next_second + .03 - time.time()))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = [executor.submit(browse, touch_url, visit_cookie) for _ in range(2)]
+        assert [response.result(timeout=12) for response in responses] == [302, 302]
+    wait_until(lambda: backlog() == 0 and totals(touch_full) == [2, 2, 2], 15, "two real HTTP visits")
+    assert int(sql("SELECT COUNT(*) FROM t_link_stats_event")) - before_touch == 2
+    assert sql(f"SELECT COUNT(DISTINCT create_time) FROM t_link_access_logs WHERE full_short_url='{touch_full}'") == "1"
+    assert sql(f"SELECT today_pv,today_uv,today_uip FROM t_link_stats_today WHERE full_short_url='{touch_full}'") == "2\t1\t1"
+
     day = datetime.now(timezone(timedelta(hours=8))).replace(hour=0, minute=0, second=0, microsecond=0)
     def payload(url, timestamp):
         return json.dumps({"fullShortUrl": url, "uv": "LegacyVisitorA", "remoteAddr": "192.0.2.15",
@@ -147,11 +163,17 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
         expr = "local ids = {}; for i,p in ipairs(ARGV) do ids[i] = redis.call('XADD',KEYS[1],'*','statsRecord',p) end; return ids"
         return redis("EVAL", expr, "1", STREAM, *payloads).splitlines()
 
+    def replay_into_stream(fields):
+        expr = "return redis.call('XADD', KEYS[1], '*', unpack(ARGV))"
+        receipt = redis("EVAL", expr, "1", STREAM, *fields)
+        assert re.fullmatch(r"\d+-\d+", receipt), receipt
+        return receipt
+
     def verify_retention_replays():
         if sql("SELECT DATABASE()") != "linkstamp_regression" or backlog() != 0:
             raise RuntimeError("Replay fixture requires the idle, isolated statistics schema")
         url = create().removeprefix("http://")
-        visit = payload(url, day)
+        visit = identified(payload(url, day))
         snapshot = "verification:stream-backup:" + secrets.token_hex(8)
         gate = proxy.arm((b"EVAL", b"EVALSHA"), GROUP.encode(), "hold-command")
         try:
@@ -196,17 +218,79 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
             assert replay_id != original_id
             wait_until(lambda: not redis("XRANGE", STREAM, replay_id, replay_id) and backlog() == 0,
                        20, "new-ID replay acknowledgement")
-            assert totals(url) == [3, 3, 3] and marker_count() == 1
+            assert totals(url) == [2, 2, 2] and marker_count() == 1
             return {"same_id_with_marker": [1, 1, 1], "pruned_after_ack_without_restore": [1, 1, 1],
                     "same_id_from_older_backup_after_pruning": [2, 2, 2],
-                    "identical_payload_with_new_stream_id": [3, 3, 3]}
+                    "same_event_with_new_stream_id": [2, 2, 2]}
         finally:
             redis("DEL", snapshot)
+
+    def identified(serialized, **overrides):
+        return json.dumps({**json.loads(serialized), "eventId": str(uuid4()), **overrides})
+
+    def finish(record_ids):
+        wait_until(lambda: all(not redis("XRANGE", STREAM, item, item) for item in record_ids) and backlog() == 0,
+                   22, "all event deliveries settled")
+
+    identity_url = create().removeprefix("http://")
+    identity = identified(payload(identity_url, day))
+    distinct_click = identified(identity)
+    event_ids = [json.loads(item)["eventId"] for item in (identity, distinct_click)]
+    first_ids = add([identity, identity, distinct_click])
+    finish(first_ids)
+    assert totals(identity_url) == [2, 2, 2]
+    before_conflicts = int(redis("XLEN", DEAD))
+    conflict = json.dumps({**json.loads(identity), "remoteAddr": "192.0.2.122"})
+    invalid_url = create().removeprefix("http://")
+    rejected_ids = add([identity, conflict, identified(payload(invalid_url, day), eventId=""),
+                        identified(payload(invalid_url, day), eventId=None),
+                        identified(payload(invalid_url, day), eventId="bad")])
+    finish(rejected_ids)
+    assert len(set(first_ids + rejected_ids)) == 8
+    assert totals(identity_url) == [2, 2, 2] and totals(invalid_url) == [0, 0, 0]
+    assert int(redis("XLEN", DEAD)) - before_conflicts == 4
+    assert sql(f"SELECT COUNT(*) FROM t_link_stats_event WHERE event_id IN ('{event_ids[0]}','{event_ids[1]}')") == "2"
+    assert sql(f"SELECT today_pv,today_uv,today_uip FROM t_link_stats_today WHERE full_short_url='{identity_url}'") == "2\t1\t1"
+
+    # Replay a migrated v1 identity under a new Redis ID. An unrelated event may now reuse that
+    # historical delivery ID at the DB layer because it is no longer unique.
+    legacy_url = create().removeprefix("http://")
+    # The delivery-only runner migrates this row from the v1 fixture. The full
+    # runner starts with a clean v2 schema and plants the matching legacy fact here.
+    if sql("SELECT COUNT(*) FROM t_link_stats_event WHERE event_id='legacy:short-link:stats-stream:1-0'") == "0":
+        assert sql("SELECT DATABASE()") == "linkstamp_regression"
+        sql("INSERT INTO t_link_stats_event(event_id,stream_id) VALUES ('legacy:short-link:stats-stream:1-0','1-0')")
+    marker = replay_into_stream(("statsRecord", payload(legacy_url, day), "sourceStream", STREAM,
+                                 "originalStreamId", "1-0"))
+    finish([marker])
+    assert totals(legacy_url) == [0, 0, 0]
+    assert sql("SELECT COUNT(*) FROM t_link_stats_event WHERE event_id='legacy:short-link:stats-stream:1-0'") == "1"
+    sql("INSERT INTO t_link_stats_event(event_id,stream_id) VALUES ('fixture-recycled-delivery','1-0')")
+    assert sql("SELECT COUNT(*) FROM t_link_stats_event WHERE stream_id='1-0'") == "2"
+
+    rollback_url = create().removeprefix("http://")
+    failing = identified(payload(rollback_url, day))
+    failing_event = json.loads(failing)["eventId"]
+    rollback_before_log_failure = metric("linkstamp.stats.rollback")
+    sql("CREATE TRIGGER reject_fixture_access_log BEFORE INSERT ON t_link_access_logs "
+        "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='isolated insert fault'")
+    try:
+        failing_delivery = add([failing])[0]
+        wait_until(lambda: metric("linkstamp.stats.rollback") > rollback_before_log_failure, 12,
+                   "rollback after the access log write failed")
+        assert sql(f"SELECT COUNT(*) FROM t_link_stats_event WHERE event_id='{failing_event}'") == "0"
+        assert totals(rollback_url) == [0, 0, 0]
+        assert inspect("XPENDING", STREAM, GROUP, failing_delivery, failing_delivery, "1")
+    finally:
+        sql("DROP TRIGGER reject_fixture_access_log")
+    finish([failing_delivery])
+    assert sql(f"SELECT COUNT(*) FROM t_link_stats_event WHERE event_id='{failing_event}'") == "1"
+    assert totals(rollback_url) == [1, 1, 1]
 
     poisoned = create().removeprefix("http://")
     archived_code = "ar" + secrets.token_hex(3)
     archived_url = f"127.0.0.1:{app_port}/{archived_code}"
-    archived_payload = payload(archived_url, day)
+    archived_payload = identified(payload(archived_url, day))
     rollback_before = metric("linkstamp.stats.rollback")
     exhausted_before = metric("linkstamp.stats.dead_letter", "exhausted", "reason")
     bad, good = add([archived_payload, payload(poisoned, day)])
@@ -216,23 +300,33 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
                35, "poison isolation and exhausted retry")
     assert totals(poisoned) == [1, 1, 1] and metric("linkstamp.stats.dead_letter", "exhausted", "reason") - exhausted_before == 1
     archived = []
-    for _, fields in inspect("XRANGE", DEAD, "-", "+"):
+    dead_id = None
+    for entry_id, fields in inspect("XRANGE", DEAD, "-", "+"):
         if isinstance(fields, list):
             fields = dict(zip(fields[::2], fields[1::2], strict=True))
         if fields.get("originalId") == bad:
-            archived.append(fields["statsRecord"])
-    assert archived == [archived_payload] and totals(archived_url) == [0, 0, 0]
+            archived.append(fields)
+            dead_id = entry_id
+    assert [record["statsRecord"] for record in archived] == [archived_payload]
+    assert archived[0]["eventId"] == json.loads(archived_payload)["eventId"]
+    assert archived[0]["originalStreamId"] == bad and int(archived[0]["eventTimeMs"]) > 0
+    assert totals(archived_url) == [0, 0, 0]
     restored_link = http_json(api + "/create", {"gid": gid, "originUrl": destination, "createdType": 1,
                               "validDateType": 0, "customCode": archived_code, "describe": "dead-letter fixture"}, headers)
     assert restored_link["fullShortUrl"].removeprefix("http://") == archived_url
     replay_ids = [bad]
-    for count in (1, 2):
-        replay_id = add(archived)[0]
+    before_preview = entries_added()
+    assert replay_archived(dead_id, False).startswith("Preview:")
+    assert entries_added() == before_preview
+    for _ in range(2):
+        receipt = replay_archived(dead_id, True)
+        assert receipt.startswith("Replay admitted as "), receipt
+        replay_id = receipt.split()[-1]
         assert replay_id not in replay_ids
         replay_ids.append(replay_id)
         wait_until(lambda: not redis("XRANGE", STREAM, replay_id, replay_id) and backlog() == 0,
                    18, "dead-letter payload replay")
-        assert totals(archived_url) == [count, count, count]
+        assert totals(archived_url) == [1, 1, 1]
     invalid_before = metric("linkstamp.stats.dead_letter", "invalid_payload", "reason")
     add(["{invalid"])
     wait_until(lambda: metric("linkstamp.stats.dead_letter", "invalid_payload", "reason") - invalid_before == 1,
@@ -336,6 +430,29 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
     per_day = sql(f"SELECT today_pv,today_uv,today_uip FROM t_link_stats_today WHERE full_short_url='{dual_url}' ORDER BY date")
     assert per_day.splitlines() == ["1\t1\t1", "1\t1\t1"]
 
+    concurrent_url = create().removeprefix("http://")
+    concurrent = identified(payload(concurrent_url, day))
+    concurrent_event = json.loads(concurrent)["eventId"]
+    route_key = f"short-link:lock:update-gid:{concurrent_url}".encode()
+    first_lock = proxy.arm((b"EVAL", b"EVALSHA"), route_key, "hold-command")
+    second_lock = None
+    try:
+        first_delivery = add([concurrent])[0]
+        first_lock.wait()
+        second_lock = proxy.arm((b"EVAL", b"EVALSHA"), route_key, "hold-command")
+        second_delivery = add([concurrent])[0]
+        second_lock.wait()
+        owners = {item[0]: item[1] for item in inspect("XPENDING", STREAM, GROUP, "-", "+", "20")}
+        assert owners[first_delivery] != owners[second_delivery]
+        assert totals(concurrent_url) == [0, 0, 0]
+    finally:
+        first_lock.release.set()
+        if second_lock:
+            second_lock.release.set()
+    finish([first_delivery, second_delivery])
+    assert totals(concurrent_url) == [1, 1, 1]
+    assert sql(f"SELECT COUNT(*) FROM t_link_stats_event WHERE event_id='{concurrent_event}'") == "1"
+
     slow_url = create().removeprefix("http://")
     pause = proxy.arm((b"EVAL", b"EVALSHA"), f"short-link:lock:update-gid:{slow_url}".encode(), "hold-command")
     replacement_ack = None
@@ -389,8 +506,15 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
 
     return {"rejected_xadd": rejected_result,
             "backlog_diagnosis": {"idle": idle_diagnosis, "blocked": blocked_diagnosis, "after_recovery": drained_diagnosis},
-            "xadd_reply_timeout": {"status": 302, "actual_stream_delta": 1, "unconfirmed_delta": 1,
+            "xadd_reply_timeout": {"status": 302, "actual_stream_delta": 2, "unconfirmed_delta": 1,
                                    "independent_access_daily_total": [2, 2, 2]},
+            "business_identity": {"stream_ids": first_ids + rejected_ids, "unique_clicks": 2,
+                                  "dead_letter_isolated": 4, "daily_pv_uv_ip": [2, 1, 1]},
+            "legacy_migration": {"legacy_replay_pv": 0, "physical_rows_with_reused_stream_id": 2},
+            "detail_fault": {"effects_before_retry": [0, 0, 0], "effects_after_retry": [1, 1, 1]},
+            "same_event_two_consumers": {"different_stream_ids": True, "different_consumers": True,
+                                         "access_daily_total": [1, 1, 1]},
+            "actual_same_second_visits": {"http_302": 2, "new_business_events": 2, "daily_pv_uv_ip": [2, 1, 1]},
             "restart_before_ack": recovery_samples,
             "retention_replays": retention_replays,
             "premature_dedupe_pruning": {"redis_entries_added": 1, "pending_when_pruned": 1,
@@ -400,7 +524,7 @@ def stats_checks(proxy, redis, inspect, sql, gateway_port, app_port, restart, pa
                           "exhausted_dead_letter_delta": 1, "malformed_dead_letter_delta": 1},
             "dead_letter_replay": {"original_visit_count": 0, "replayed_ids_distinct": len(set(replay_ids)) == 3,
                                    "first_replay_access_daily_total": [1, 1, 1],
-                                   "second_replay_access_daily_total": [2, 2, 2]},
+                                   "second_replay_access_daily_total": [1, 1, 1]},
             "ack_failure": {"errors_delta": 1, "committed_access_daily_total": [1, 1, 1],
                             "last_commit_epoch_seconds": metric("linkstamp.stats.last.commit"),
                             "last_ack_epoch_seconds": metric("linkstamp.stats.last.ack")},

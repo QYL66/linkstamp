@@ -45,7 +45,7 @@ public class ShortLinkStatsStreamInitializeTask implements InitializingBean {
         try {
             linkStatsEventMapper.checkTable();
         } catch (DataAccessException ex) {
-            throw new IllegalStateException("Verify the database connection and apply resources/database/migrate-visit-stats.sql before starting LinkStamp.", ex);
+            throw new IllegalStateException("Verify the database connection and check the visit statistics schema and apply the event identity migration before starting LinkStamp.", ex);
         }
         try {
             stringRedisTemplate.opsForStream().createGroup(

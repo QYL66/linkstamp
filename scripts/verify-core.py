@@ -222,7 +222,7 @@ def run(options):
     latest = redis("XREVRANGE", STREAM, "+", "-", "COUNT", "1").splitlines()
     last_millis = int(latest[0].split("-")[0]) if latest else 0
     replay = f"{max(raw_seconds * 1000 + raw_microseconds // 1000, last_millis) + 100}-0"
-    sql(f"INSERT INTO t_link_stats_event(stream_id) VALUES ('{replay}')")
+    sql(f"INSERT INTO t_link_stats_event(event_id,stream_id) VALUES ('legacy:short-link:stats-stream:{replay}','{replay}')")
     duplicate_payload = json.dumps({"fullShortUrl": stats_full_url, "uv": "duplicate-must-not-write",
                                     "remoteAddr": "192.0.2.12", "currentDate": int(today.timestamp() * 1000)})
     assert redis("XADD", STREAM, replay, "statsRecord", stdin=duplicate_payload) == replay
